@@ -32,7 +32,11 @@ jobs:
             TAG="main"
           fi
           echo "tags=ghcr.io/${{ github.repository_owner }}/streamvault-cloud:${TAG},ghcr.io/${{ github.repository_owner }}/streamvault-cloud:${{ github.sha }}" >> $GITHUB_OUTPUT
-          echo "latest=${TAG == 'main'}" >> $GITHUB_OUTPUT
+          if [ "$TAG" = "main" ]; then
+            echo "latest=true" >> $GITHUB_OUTPUT
+          else
+            echo "latest=false" >> $GITHUB_OUTPUT
+          fi
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3

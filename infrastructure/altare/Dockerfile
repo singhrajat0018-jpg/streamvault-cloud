@@ -10,11 +10,11 @@ RUN /opt/venv/bin/pip install --no-cache-dir -r requirements.txt
 FROM python:3.12.7-slim-bookworm AS runtime
 # Real FFmpeg/FFprobe bundled in-image (requirement #4). Build-time assertions
 # fail the image if encoders/protocols expected for YouTube RTMPS are missing.
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl \
  && ffmpeg -version | head -1 \
  && ffprobe -version | head -1 \
  && ffmpeg -hide_banner -encoders 2>/dev/null | grep -E " libx264| aac " \
- && ffmpeg -hide_banner -protocols 2>/dev/null | grep -E "^\s+rtmps$" \
+ && ffmpeg -hide_banner -protocols 2>/dev/null | grep -qw rtmps \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10002 --create-home --shell /bin/bash appuser
 COPY --from=builder /opt/venv /opt/venv
