@@ -34,6 +34,7 @@ const STATE_STYLES: Record<string, string> = {
   CONNECTING: "bg-sky-50 text-sky-700 border-sky-200", STARTING: "bg-sky-50 text-sky-700 border-sky-200",
   RECONNECTING: "bg-amber-50 text-amber-700 border-amber-200", STOPPED: "bg-slate-100 text-slate-500 border-slate-200",
   FAILED: "bg-red-50 text-red-600 border-red-200", CREATED: "bg-slate-100 text-slate-500 border-slate-200",
+  QUEUED: "bg-amber-50 text-amber-700 border-amber-200", VALIDATING: "bg-sky-50 text-sky-700 border-sky-200",
 };
 export const StateBadge = ({ state }: { state: string }) => (
   <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-bold tracking-wide ${STATE_STYLES[state] || STATE_STYLES.CREATED}`}>

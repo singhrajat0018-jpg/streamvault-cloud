@@ -1,12 +1,24 @@
-FROM python:3.12-slim
-# Real FFmpeg (encoder + prober) lives in the worker image — never serverless.
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
- && rm -rf /var/lib/apt/lists/* && ffmpeg -version | head -1
-WORKDIR /app
+FROM python:3.12.7-slim-bookworm AS builder
+WORKDIR /build
+RUN python -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir --upgrade pip
 COPY backend/requirements.txt ./requirements.txt
-RUN pip install --no-cache-dir -r requirements.txt
+RUN /opt/venv/bin/pip install --no-cache-dir -r requirements.txt
+
+FROM python:3.12.7-slim-bookworm AS runtime
+# Real FFmpeg (libx264/aac/rtmps) in the worker image — never serverless, never the stub.
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
+ && ffmpeg -version | head -1 && ffprobe -version | head -1 \
+ && ffmpeg -hide_banner -encoders 2>/dev/null | grep -E "libx264| aac " \
+ && ffmpeg -hide_banner -protocols 2>/dev/null | grep -E "^\s+rtmps$" \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --uid 10002 --create-home appuser
+COPY --from=builder /opt/venv /opt/venv
+ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 STREAMVAULT_FAKE_FFMPEG=0
+WORKDIR /app
 COPY backend/app ./app
 COPY backend/migrations ./migrations
 COPY backend/alembic.ini ./alembic.ini
-ENV STREAMVAULT_FAKE_FFMPEG=0
+RUN mkdir -p data/media && chown -R appuser:appuser /app
+USER appuser
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD ffmpeg -version >/dev/null 2>&1 && python -c "import app.main" || exit 1
 CMD ["python","-m","app.worker_main"]

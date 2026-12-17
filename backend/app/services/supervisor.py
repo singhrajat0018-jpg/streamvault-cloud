@@ -13,6 +13,15 @@ from ..streaming.playlist_engine import ordered_media_ids
 from ..streaming.state_machine import can_transition
 from .storage import storage
 from .events import record_event
+from . import capacity as cap
+
+class CapacityQueued(RuntimeError):
+    """Stream could not be placed now (over global limit or no server fits).
+    It stays QUEUED with desired_state=RUNNING and is promoted by a later tick
+    when capacity appears — it is not an error and never silently dropped."""
+    def __init__(self, stream_id, reason):
+        super().__init__(reason)
+        self.stream_id = stream_id; self.reason = reason
 
 def _now(): return datetime.now(timezone.utc)
 def _aware(dt):
@@ -29,6 +38,8 @@ class Supervisor:
         self._thread = None
         self._stop = threading.Event()
         self._hostname = socket.gethostname()
+        self.server_id = None  # CloudServer row for THIS host, set on first tick/placement
+        self.register_self = True  # False on a pure control-plane (production API) process: it must not pose as a worker server
 
     # ---------- lease ----------
     def acquire_lease(self, db, stream) -> StreamingWorker:
@@ -36,7 +47,19 @@ class Supervisor:
         row = (db.query(StreamingWorker).filter(StreamingWorker.stream_id == stream.id)
                .order_by(StreamingWorker.started_at.desc()).first())
         if row and _aware(row.lease_expires_at) and _aware(row.lease_expires_at) > now and row.worker_host != self.host and row.status not in ("STOPPED", "FAILED"):
-            raise RuntimeError(f"stream {stream.id} is leased by worker {row.worker_host}")
+            # Failover exception: a fresh lease whose owning SERVER has been
+            # declared FAILED / heartbeat-stale may be taken over (epoch fencing
+            # still protects against a partitioned old owner recovering).
+            owner_dead = False
+            try:
+                srv = db.query(cap.CloudServer).filter(cap.CloudServer.host_id == row.worker_host).first()
+                if srv and (srv.status in ("FAILED", "DECOMMISSIONED") or not cap.server_is_fresh(srv)):
+                    owner_dead = True
+            except Exception: pass
+            if not owner_dead:
+                raise RuntimeError(f"stream {stream.id} is leased by worker {row.worker_host}")
+            record_event(db, stream_id=stream.id, level="warning", kind="lease_takeover",
+                         message=f"lease takeover from dead worker {row.worker_host} (server FAILED/stale); epoch fencing incremented")
         if not row:
             row = StreamingWorker(stream_id=stream.id, worker_host=self.host, status="STARTING")
             db.add(row)
@@ -90,12 +113,97 @@ class Supervisor:
             self._tmpdirs[stream_id] = tempfile.mkdtemp(prefix=f"sv-{stream_id[:8]}-")
         return self._tmpdirs[stream_id]
 
+    # ---------- multi-stream placement (Phase 9) ----------
+    def _ensure_server(self, db):
+        if not self.register_self: return None
+        srv = cap.ensure_local_server(db, self.host, ffmpeg_process_count=len(self.workers))
+        self.server_id = srv.id
+        return srv
+
+    def place_only(self, db, stream):
+        """Control-plane placement without spawning (production API process).
+        Grants/marks the reservation and raises CapacityQueued carrying the
+        outcome; the owning worker's tick performs the actual start."""
+        if stream.assigned_server_id:
+            srv = db.get(cap.CloudServer, stream.assigned_server_id)
+            if srv and srv.host_id != self.host and cap.server_is_fresh(srv) and not srv.draining:
+                raise CapacityQueued(stream.id, f"placed on {srv.host_id}; that worker will start it")
+            cap.release_placement(db, stream)
+        srv = self._try_place(db, stream)
+        if not srv:
+            raise CapacityQueued(stream.id, stream.placement_reason)
+        raise CapacityQueued(stream.id, f"placed on {srv.host_id}; that worker will start it")
+
+    def _queue(self, db, stream, reason):
+        changed = stream.state != "QUEUED" or stream.placement_reason != reason
+        cap.queue_stream(db, stream, reason)
+        if changed:
+            record_event(db, stream_id=stream.id, level="warning", kind="stream_queued",
+                         message=f"stream queued: {reason}")
+
+    def _try_place(self, db, stream):
+        """Grant a placement reservation or queue the stream. Returns the chosen
+        CloudServer, or None when queued (global limit / no fitting server)."""
+        self._ensure_server(db)
+        limit = cap.effective_limit(db)
+        active = cap.active_streams(db)
+        if len(active) >= limit:
+            self._queue(db, stream, f"global concurrent-stream limit reached ({len(active)}/{limit} active); waiting FIFO for a free slot")
+            return None
+        server, why = cap.choose_server(db, stream)
+        if not server:
+            self._queue(db, stream, f"no cloud server has safe capacity: {why}")
+            cap.maybe_request_scaleout(db, why)
+            return None
+        est = cap.place_stream(db, stream, server)
+        record_event(db, stream_id=stream.id, level="system", kind="stream_placed",
+                     message=(f"placed on {server.host_id} (est {est['cpu_cores']} cores, "
+                              f"{est['ram_gb']} GB RAM, {est['egress_kbps']:.0f} kbps egress)"))
+        try: cap.maybe_request_scaleout(db)
+        except Exception: pass
+        return server
+
+    def _check_placement(self, db, stream):
+        """For direct start_stream calls: ensure this stream holds a reservation
+        on THIS host. Raises CapacityQueued when over limit / no fit / placed remotely."""
+        if stream.assigned_server_id:
+            srv = db.get(cap.CloudServer, stream.assigned_server_id)
+            if srv and srv.host_id != self.host and not srv.draining and cap.server_is_fresh(srv) and srv.status not in ("FAILED", "DECOMMISSIONED"):
+                self._queue(db, stream, f"placed on remote server {srv.host_id}; that worker will start it")
+                # keep reservation: restore assignment cleared by queue? queue_stream does not clear; state QUEUED only
+                raise CapacityQueued(stream.id, stream.placement_reason)
+            if srv and (srv.status in ("FAILED", "DECOMMISSIONED") or srv.draining or not cap.server_is_fresh(srv)):
+                cap.release_placement(db, stream)  # fall through and re-place
+            elif srv:
+                return srv  # assigned to us
+            else:
+                cap.release_placement(db, stream)
+        srv = self._try_place(db, stream)
+        if not srv:
+            raise CapacityQueued(stream.id, stream.placement_reason)
+        if srv.host_id != self.host:
+            raise CapacityQueued(stream.id, f"placed on remote server {srv.host_id}; that worker will start it")
+        return srv
+
+    def _failover_sweep(self, db):
+        """Detect heartbeat-dead remote servers; their streams re-queue for re-placement."""
+        try:
+            summaries = cap.detect_failed_servers(db, exclude_host_id=self.host)
+        except Exception:
+            return []
+        for s in summaries:
+            record_event(db, stream_id="", level="error", kind="server_failed",
+                         message=(f"cloud server {s['host_id']} heartbeat timeout — marked FAILED; "
+                                  f"{len(s['affected_streams'])} stream(s) re-queued for failover: {s['affected_streams']}"))
+        return summaries
+
     # ---------- start / stop ----------
     def start_stream(self, db, stream, source_kind=None) -> dict:
         with self._lock:
             if stream.id in self.workers and self.workers[stream.id].alive:
                 return {"already_running": True, "pid": self.workers[stream.id].pid}  # idempotent
             self._reap_stale_pid(db, stream.id)
+            self._check_placement(db, stream)  # may raise CapacityQueued; reservation precedes any spawn
             dest = db.query(StreamDestination).filter(StreamDestination.stream_id == stream.id).first()
             cred = db.query(StreamCredential).filter(StreamCredential.stream_id == stream.id).first()
             if not dest or not cred:
@@ -176,12 +284,14 @@ class Supervisor:
                         times.append(now_ts); self._restart_times[sid] = times
                         if classify_ffmpeg_lines(lines) == "auth_failed":
                             s.state = "FAILED"; s.desired_state = "STOPPED"
+                            s.assigned_server_id = None; s.reserved_cpu_cores = 0; s.reserved_ram_gb = 0; s.reserved_egress_kbps = 0
                             s.last_error = "destination rejected the stream key (auth/handshake failure) — fix the key, then start again"
                             sdb.commit()
                             record_event(sdb, stream_id=sid, level="error", kind="destination_failed",
                                          message="YouTube/RTMPS rejected credentials; not restarting. Correct the stream key, then start the stream.", secrets=[key])
                         elif len(times) > settings.max_restarts_per_hour:
                             s.state = "FAILED"; s.desired_state = "STOPPED"
+                            s.assigned_server_id = None; s.reserved_cpu_cores = 0; s.reserved_ram_gb = 0; s.reserved_egress_kbps = 0
                             s.last_error = f"restart budget exhausted ({settings.max_restarts_per_hour}/h) — manual start required after cooldown"
                             sdb.commit()
                             record_event(sdb, stream_id=sid, level="error", kind="restart_budget_exhausted",
@@ -205,7 +315,7 @@ class Supervisor:
             worker = FFmpegWorker(stream.id, on_metrics, on_exit, on_log)
             pid = worker.start(argv, secrets=[key])
             self.workers[stream.id] = worker
-            row.process_pid = pid; db.commit()
+            row.process_pid = pid; row.server_id = stream.assigned_server_id or self.server_id; db.commit()
             return {"already_running": False, "pid": pid, "source": stream.current_source}
 
     def stop_stream(self, db, stream):
@@ -215,28 +325,35 @@ class Supervisor:
             self._restart_at.pop(stream.id, None)
             self.release_lease(db, stream.id, status="STOPPED")
             self._set_state(db, stream, "STOPPED")
+            cap.release_placement(db, stream)  # frees the reservation for queued streams
             record_event(db, stream_id=stream.id, level="info", kind="worker_stopped", message="worker stopped (graceful SIGTERM)")
 
     def restart_stream(self, db, stream):
         src = stream.current_source
         self.stop_stream(db, stream)
         stream.state = "QUEUED"; db.commit()
-        return self.start_stream(db, stream, source_kind=("fallback" if src == "fallback" else None))
+        try:
+            return self.start_stream(db, stream, source_kind=("fallback" if src == "fallback" else None))
+        except CapacityQueued as e:
+            return {"queued": True, "state": stream.state, "reason": e.reason}
 
     # ---------- reconciliation + tick ----------
     def reconcile(self):
+        """Boot reconciliation: re-register this host, fail over dead servers,
+        then converge desired state (place + start what fits HERE, queue the rest).
+        Never marks anything LIVE — only confirmed frames do."""
         db = SessionLocal()
         try:
-            running = db.query(Stream).filter(Stream.desired_state == "RUNNING").all()
-            for s in running:
-                try:
-                    if s.id not in self.workers or not self.workers[s.id].alive:
-                        self.start_stream(db, s)
-                        record_event(db, stream_id=s.id, level="system", kind="reconciled", message="reconciled RUNNING stream after restart")
-                except Exception as e:
-                    record_event(db, stream_id=s.id, level="error", kind="reconcile_failed", message=str(e)[:500])
-            stopped = db.query(Stream).filter(Stream.desired_state == "STOPPED").all()
-            for s in stopped:
+            self._ensure_server(db)
+            self._failover_sweep(db)
+            before = set(self.workers)
+            self._reconcile_desired(db)
+            for s in db.query(Stream).filter(Stream.desired_state == "RUNNING").all():
+                if s.id in self.workers and s.id not in before:
+                    record_event(db, stream_id=s.id, level="system", kind="reconciled", message="reconciled RUNNING stream after restart")
+                elif s.state == "QUEUED":
+                    pass  # queued streams reconcile on a later tick when capacity frees
+            for s in db.query(Stream).filter(Stream.desired_state == "STOPPED").all():
                 if s.id in self.workers and self.workers[s.id].alive:
                     self.stop_stream(db, s)
         finally: db.close()
@@ -245,12 +362,15 @@ class Supervisor:
         db = SessionLocal()
         try:
             now_t = time.time()
+            self._ensure_server(db)       # heartbeat this host (freshness = placement eligibility)
+            self._failover_sweep(db)      # dead remote servers -> their streams re-queue
             for sid, (when, attempt) in list(self._restart_at.items()):
                 if when <= now_t:
                     s = db.get(Stream, sid)
                     if s and s.desired_state == "RUNNING":
                         del self._restart_at[sid]
                         try: self.start_stream(db, s)
+                        except CapacityQueued: pass  # re-queued; promotion sweep below handles retry
                         except Exception as e: record_event(db, stream_id=sid, level="error", kind="restart_failed", message=str(e)[:500])
                     else: self._restart_at.pop(sid, None)
             # live-input fallback / switch-back
@@ -286,19 +406,42 @@ class Supervisor:
 
     def _reconcile_desired(self, db):
         """Continuous reconciliation: DB desired_state is truth; workers converge to it every tick.
-        This is what makes scheduler/API-only desired_state changes take effect without a supervisor restart."""
+        Phase 9: promotion is FIFO by queued_at; placement respects the global limit
+        and per-server resources; streams placed on a healthy REMOTE server are left
+        for that worker (this tick only starts streams assigned to THIS host)."""
         now_t = time.time()
-        for s in db.query(Stream).filter(Stream.desired_state == "RUNNING").all():
+        self._ensure_server(db)
+        rows = (db.query(Stream).filter(Stream.desired_state == "RUNNING")
+                .order_by(Stream.queued_at.asc(), Stream.created_at.asc()).all())
+        for s in rows:
             if s.id in self.workers and self.workers[s.id].alive: continue
             if s.id in self._restart_at and self._restart_at[s.id][0] > now_t: continue
             if s.state == "FAILED": continue  # terminal: operator must act (auth failure / budget)
+            # remote-owned? skip unless that server is gone/draining/stale (then release + re-place)
+            if s.assigned_server_id:
+                srv = db.get(cap.CloudServer, s.assigned_server_id)
+                if srv and srv.host_id != self.host:
+                    if srv.draining or srv.status in ("FAILED", "DECOMMISSIONED") or not cap.server_is_fresh(srv):
+                        cap.release_placement(db, s)
+                    else:
+                        continue
+                elif not srv:
+                    cap.release_placement(db, s)
             try: self.start_stream(db, s)
+            except CapacityQueued:
+                continue  # queued with reason recorded; promoted on a later tick
             except Exception as e:
                 self._restart_at[s.id] = (now_t + 60, 0)
                 record_event(db, stream_id=s.id, level="error", kind="reconcile_failed", message=str(e)[:400])
         for s in db.query(Stream).filter(Stream.desired_state == "STOPPED").all():
             if s.id in self.workers and self.workers[s.id].alive:
                 self.stop_stream(db, s)
+            elif s.assigned_server_id and s.state not in ("STOPPED",):
+                # desired STOPPED but reservation lingering (e.g. remote placement): release if ours/stale
+                if s.id not in self.workers:
+                    srv = db.get(cap.CloudServer, s.assigned_server_id)
+                    if srv and srv.host_id == self.host:
+                        cap.release_placement(db, s); s.state = "STOPPED"; db.commit()
 
     def _stall_watchdog(self, db):
         """No advancing frames while supposedly LIVE => classify OUTPUT_STALLED, recycle the process once."""

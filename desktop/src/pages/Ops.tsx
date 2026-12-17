@@ -124,33 +124,98 @@ export function AnalyticsPage() {
   );
 }
 
-/* ---------------- Cloud Infrastructure ---------------- */
+/* ---------------- Cloud Infrastructure / Multi-stream capacity ---------------- */
 export function CloudPage() {
-  const data = usePollSimple("/monitoring/workers", 3000);
-  const data2 = usePollSimple("/monitoring/overview", 5000);
-  if (!data) return <Empty title="Loading cloud…" sub="" />;
+  const capD = usePollSimple("/monitoring/capacity", 3000);
+  const workers = usePollSimple("/monitoring/workers", 5000);
+  const scales = usePollSimple("/cloud/scale-requests", 8000);
+  const bench = usePollSimple("/monitoring/benchmarks", 15000);
+  const [msg, setMsg] = useState("");
+  const act = async (fn: () => Promise<any>, ok: string) => { try { await fn(); setMsg(ok); } catch (e: any) { setMsg(e.message); } };
+  if (!capD) return <Empty title="Loading cloud capacity…" sub="" />;
+  const servers = capD.servers || [];
   return (
     <div className="space-y-4 fade-up">
+      {msg && <div className="rounded-xl bg-slate-50 dark:bg-slate-800 px-3 py-2 text-sm">{msg}</div>}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <Stat label="Provider" value={data.provider} sub={data.ffmpeg_version} />
-        <Stat label="Concurrency cap" value={`${data.capacity?.max_streams ?? "—"} streams`} sub="plan-enforced server-side" />
-        <Stat label="FFmpeg" value={data.fake_ffmpeg ? "stub (dev)" : data.ffmpeg_available ? "ready" : "missing"} sub={data.fake_ffmpeg ? "set STREAMVAULT_FAKE_FFMPEG=0 with real ffmpeg" : "worker image"} />
-        <Stat label="Live egress now" value={data2?.current_bitrate_kbps ? `${Math.round(data2.current_bitrate_kbps)} kbps` : "0 kbps"} sub="1080p ≈ 1.95 TB/mo per stream" />
+        <Stat label="Configured streams" value={String(capD.configured_streams ?? 0)} sub={`limit ${capD.limit} · ${capD.available_slots} slots free`} />
+        <Stat label="Active / Live" value={`${capD.active_streams} / ${capD.live_streams}`} sub={`${capD.queued_streams} queued · ${capD.failed_streams} failed`} />
+        <Stat label="Cloud servers" value={String(capD.cloud_servers)} sub={`${capD.healthy_servers} healthy`} />
+        <Stat label="Est. monthly spend" value={capD.estimated_monthly_expenditure_usd != null ? `$${Number(capD.estimated_monthly_expenditure_usd).toFixed(2)}` : "—"} sub={capD.monthly_budget_usd ? `budget $${capD.monthly_budget_usd}/mo` : "no budget set"} />
+        <Stat label="CPU utilization" value={`${capD.cpu_utilization_pct}%`} sub="mean across healthy servers" />
+        <Stat label="RAM utilization" value={`${capD.ram_utilization_pct}%`} sub="mean across healthy servers" />
+        <Stat label="Outbound now" value={`${Math.round(capD.total_outbound_kbps || 0)} kbps`} sub={`${(capD.total_outbound_mbps || 0).toFixed(2)} Mbps aggregate`} />
+        <Stat label="FFmpeg" value={workers?.fake_ffmpeg ? "stub (dev)" : workers?.ffmpeg_available ? "ready" : "—"} sub={workers?.ffmpeg_version || "per worker host"} />
       </div>
+
       <Card>
-        <h3 className="font-bold mb-3 flex items-center gap-2"><Server size={17} /> Workers</h3>
-        <div className="space-y-2">
-          {(data.items || []).map((w: any) => (
-            <div key={w.id} className="flex flex-wrap items-center gap-3 rounded-xl bg-slate-50 dark:bg-slate-800 px-3 py-2.5 text-sm">
-              <Activity size={15} className={w.status === "LIVE" ? "text-emerald-500" : "text-slate-400"} />
-              <span className="font-medium">{w.worker_host}</span><span className="text-xs font-bold">{w.status}</span>
-              <span className="text-xs text-slate-400">pid {w.pid || "—"} · {w.resolution || "—"} · {Math.round(w.bitrate_kbps)} kbps · {w.fps_actual} fps · restarts {w.restart_count}</span>
-              <span className="text-xs text-slate-400 ml-auto">heartbeat {w.last_heartbeat_at ? new Date(w.last_heartbeat_at).toLocaleTimeString() : "—"}</span>
-            </div>))}
-          {!(data.items || []).length && <p className="text-sm text-slate-400">No workers have registered yet. Start a stream to spawn one.</p>}
+        <h3 className="font-bold mb-2 flex items-center gap-2"><Server size={17} /> Concurrent-stream limit (admin)</h3>
+        <p className="text-sm text-slate-400 mb-3">Initial/default capacity is <b>5</b>. Raising the limit never exceeds safe server capacity — workers re-evaluate CPU/RAM/network placement and promote queued streams FIFO. Streams over the limit are queued, not rejected.</p>
+        <div className="flex flex-wrap gap-2 items-center">
+          {(capD.preset_limits || [5, 10, 25, 50]).map((n: number) => (
+            <Btn key={n} variant={capD.limit === n ? "primary" : "soft"} onClick={() => act(async () => api("/admin/capacity/limit", { method: "PUT", body: JSON.stringify({ limit: n }) }), `Limit set to ${n} — workers re-evaluate on next tick`)}>{n} streams</Btn>))}
+          <span className="text-xs text-slate-400">Current: <b>{capD.limit}</b> (admin-defined values also accepted server-side)</span>
         </div>
-        <div className="mt-4 text-xs text-slate-400 flex gap-4"><span className="flex items-center gap-1"><Cpu size={13} /> CPU/memory are reported by the host agent in production; bitrate/fps/frames above are live from FFmpeg stats.</span><span className="flex items-center gap-1"><HardDrive size={13} /> {fmtBytes(data2?.storage_used_bytes || 0)} object storage</span></div>
+        {(capD.queued || []).length > 0 && <div className="mt-3 space-y-1">{(capD.queued || []).map((q: any) => (
+          <div key={q.id} className="text-sm rounded-lg bg-amber-50 dark:bg-amber-950 px-3 py-1.5"><b>{q.name}</b> — queued: {q.reason}</div>))}</div>}
       </Card>
+
+      <Card>
+        <h3 className="font-bold mb-3 flex items-center gap-2"><Server size={17} /> Cloud servers</h3>
+        <div className="space-y-2">
+          {servers.map((s: any) => (
+            <div key={s.id} className="flex flex-wrap items-center gap-3 rounded-xl bg-slate-50 dark:bg-slate-800 px-3 py-2.5 text-sm">
+              <Activity size={15} className={s.status === "HEALTHY" ? "text-emerald-500" : "text-slate-400"} />
+              <span className="font-medium">{s.name}</span>
+              <span className="text-xs font-bold">{s.status}{s.draining ? " (draining)" : ""}</span>
+              <span className="text-xs text-slate-400">{s.provider} · {s.instance_type || "—"} · {s.vcpu} vCPU / {s.ram_gb} GB · slots {s.reserved_slots}/{s.max_worker_slots} · reserved {s.reserved_cpu_cores} cores, {s.reserved_ram_gb} GB, {Math.round(s.reserved_egress_kbps)} kbps · host CPU {s.cpu_util_pct}% RAM {s.ram_util_pct}% · ${s.monthly_cost_usd}/mo</span>
+              <span className="ml-auto flex gap-1">
+                <Btn variant="soft" onClick={() => act(async () => api(`/cloud/servers/${s.id}/drain`, { method: "POST", body: JSON.stringify({ draining: !s.draining }) }), s.draining ? "Server undrained" : "Server draining — no new placements")}>{s.draining ? "Undrain" : "Drain"}</Btn>
+              </span>
+            </div>))}
+          {!servers.length && <p className="text-sm text-slate-400">No cloud servers registered yet. A worker registers itself on startup; provisioned machines appear after approval + registration.</p>}
+        </div>
+      </Card>
+
+      <Card>
+        <h3 className="font-bold mb-3 flex items-center gap-2"><Cpu size={17} /> Scale-out requests</h3>
+        <p className="text-sm text-slate-400 mb-3">Capacity demand creates a <b>pending</b> request. Paid provisioning only happens after explicit admin approval within budget — approval here is that confirmation.</p>
+        <div className="space-y-2">
+          {(scales?.items || []).map((r: any) => (
+            <div key={r.id} className="flex flex-wrap items-center gap-3 rounded-xl bg-slate-50 dark:bg-slate-800 px-3 py-2 text-sm">
+              <span className="font-bold text-xs">{r.status}</span><span className="text-xs text-slate-400">{r.instance_type} · est ${Number(r.estimated_monthly_usd || 0).toFixed(2)}/mo · {r.reason}</span>
+              {r.status === "PENDING_APPROVAL" && <span className="ml-auto flex gap-1">
+                <Btn variant="soft" onClick={() => act(async () => api(`/cloud/scale-requests/${r.id}/approve`, { method: "POST", body: "{}" }), "Scale request approved")}>Approve</Btn>
+                <Btn variant="danger" onClick={() => act(async () => api(`/cloud/scale-requests/${r.id}/reject`, { method: "POST", body: "{}" }), "Scale request rejected")}>Reject</Btn></span>}
+            </div>))}
+          {!(scales?.items || []).length && <p className="text-sm text-slate-400">No pending scale-out demand. (Non-admin accounts cannot list requests; the server enforces this.)</p>}
+        </div>
+      </Card>
+
+      <div className="grid lg:grid-cols-2 gap-4">
+        <Card>
+          <h3 className="font-bold mb-3 flex items-center gap-2"><Activity size={17} /> FFmpeg workers</h3>
+          <div className="space-y-2">
+            {(workers?.items || []).slice(0, 12).map((w: any) => (
+              <div key={w.id} className="flex flex-wrap items-center gap-2 rounded-xl bg-slate-50 dark:bg-slate-800 px-3 py-2 text-sm">
+                <span className="font-medium">{w.worker_host}</span><span className="text-xs font-bold">{w.status}</span>
+                <span className="text-xs text-slate-400">pid {w.pid || "—"} · {w.resolution || "—"} · {Math.round(w.bitrate_kbps)} kbps · {w.fps_actual} fps · restarts {w.restart_count}</span>
+              </div>))}
+            {!(workers?.items || []).length && <p className="text-sm text-slate-400">No workers yet — start a stream to spawn one.</p>}
+          </div>
+        </Card>
+        <Card>
+          <h3 className="font-bold mb-3 flex items-center gap-2"><HardDrive size={17} /> Capacity benchmarks (measured)</h3>
+          <div className="space-y-1.5 text-sm">
+            {(bench?.items || []).slice(0, 8).map((b: any) => (
+              <div key={b.id} className="rounded-lg bg-slate-50 dark:bg-slate-800 px-3 py-1.5 text-xs text-slate-500">
+                <b>{b.profile} ×{b.streams_count}</b> — {b.avg_bitrate_kbps} kbps · CPU {b.cpu_pct}% host · RAM {b.ram_mb} MB · dropped {b.dropped_frames} · {b.duration_seconds}s on {b.host}
+              </div>))}
+            {!(bench?.items || []).length && <p className="text-sm text-slate-400">No benchmarks recorded yet. Run one from the server: <code>python -m app.services.benchmark --profile 720p --streams 5</code> — placement profiles must come from measurements like these, not assumptions.</p>}
+          </div>
+          <div className="mt-3 text-xs text-slate-400 flex gap-1 items-center"><Cpu size={13} /> Per-stream start/stop/restart/config stays on the Streams page; every stream owns an independent worker, playlist, credentials, logs and metrics.</div>
+        </Card>
+      </div>
     </div>
   );
 }

@@ -12,13 +12,14 @@ from ..core.broker import broker
 from ..core.cloud import get_provider
 from ..models import (User, Stream, StreamDestination, StreamCredential, MediaFile, Playlist, PlaylistItem,
                       StreamingWorker, StreamEvent, StreamSchedule, LiveInput, FallbackConfiguration,
-                      UsageRecord, AuditLog)
+                      UsageRecord, AuditLog, CloudServer, ScaleRequest, BenchmarkResult)
 from ..schemas import (RegisterIn, LoginIn, StreamCreate, StreamPatch, DestinationIn, MediaInitiate,
                        PlaylistCreate, PlaylistPatch, PlaylistItemsIn, ScheduleIn, InputCreate, HeartbeatIn)
 from ..services.storage import storage
 from ..services.probe import probe_media, ffmpeg_available, ffmpeg_version
 from ..services.events import record_event, audit
-from ..services.supervisor import supervisor
+from ..services.supervisor import supervisor, CapacityQueued
+from ..services import capacity as cap
 from ..services.scheduler import compute_next
 from ..streaming.state_machine import assert_transition, InvalidTransition
 from .deps import get_current_user, sha256_hex
@@ -56,6 +57,11 @@ def stream_dto(db, s: Stream):
             "last_successful_reconnect_at": str(s.last_successful_reconnect_at) if s.last_successful_reconnect_at else None,
             "error_count": s.error_count, "last_error": s.last_error,
             "yt_status": getattr(s, "yt_status", "") or "", "yt_broadcast_id": getattr(s, "yt_broadcast_id", "") or "",
+            "assigned_server_id": getattr(s, "assigned_server_id", None), "queued_at": str(s.queued_at) if getattr(s, "queued_at", None) else None,
+            "placement_reason": getattr(s, "placement_reason", "") or "",
+            "reserved": {"cpu_cores": getattr(s, "reserved_cpu_cores", 0) or 0, "ram_gb": getattr(s, "reserved_ram_gb", 0) or 0,
+                         "egress_kbps": getattr(s, "reserved_egress_kbps", 0) or 0},
+            "estimate": cap.estimate_for_stream(s),
             "destination": {"kind": dest.kind, "ingest_url": dest.ingest_url, "oauth_account": dest.oauth_account} if dest else None,
             "has_stream_key": bool(dest), "worker": ({"status": wk.status, "pid": wk.process_pid, "frames": wk.frames,
                 "dropped_frames": wk.dropped_frames, "bitrate_kbps": wk.bitrate_kbps, "fps_actual": wk.fps_actual,
@@ -291,24 +297,35 @@ def delete_stream(sid: str, user: User = Depends(get_current_user), db: Session 
 @router.post("/streams/{sid}/start")
 def start_stream(sid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     s = own_stream(db, sid, user)
-    running = db.query(Stream).filter(Stream.owner_id == s.owner_id, Stream.desired_state == "RUNNING", Stream.id != s.id).count()
-    if running >= settings.max_concurrent_streams:
-        raise HTTPException(403, f"plan limit: max {settings.max_concurrent_streams} concurrent streams")
     if s.desired_state == "RUNNING" and s.id in supervisor.workers and supervisor.workers[s.id].alive:
         return {"ok": True, "idempotent": True, "state": s.state}  # idempotent start
     try: assert_transition(s.state, "VALIDATING")
     except InvalidTransition: pass  # restart from FAILED/STOPPED allowed by machine; supervisor authoritative
     s.state = "VALIDATING"; db.commit()
     validate_playable(db, user, s)
-    s.desired_state = "RUNNING"; s.state = "QUEUED"; db.commit()
+    # Phase 9: the global limit is enforced by placement. Over-limit / no-capacity
+    # streams are QUEUED (desired RUNNING, FIFO promotion on later ticks), never
+    # rejected and never allowed to exceed the configured maximum.
+    s.desired_state = "RUNNING"; s.state = "QUEUED"
+    if not s.queued_at: s.queued_at = _now()
+    db.commit()
+    prod_control_plane = settings.env == "production" and os.environ.get("STREAMVAULT_EMBEDDED_WORKER", "1") == "0"
     try:
+        if prod_control_plane:
+            supervisor.place_only(db, s)  # always raises CapacityQueued with the outcome
         res = supervisor.start_stream(db, s)
+    except CapacityQueued as e:
+        audit(db, user.id, "stream.start_queued", s.id, s.name)
+        db.refresh(s)
+        return {"ok": True, "queued": True, "placed": bool(s.assigned_server_id), "state": s.state,
+                "assigned_server_id": s.assigned_server_id, "reason": e.reason,
+                "limit": cap.effective_limit(db)}
     except ValueError as e:
         s.desired_state = "STOPPED"; s.state = "FAILED"; s.last_error = str(e); db.commit()
         raise HTTPException(400, str(e))
     audit(db, user.id, "stream.start", s.id, s.name)
     db.refresh(s)
-    return {"ok": True, "state": s.state, **res}
+    return {"ok": True, "queued": False, "state": s.state, **res}
 
 @router.post("/streams/{sid}/stop")
 def stop_stream(sid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -631,7 +648,14 @@ def overview(user: User = Depends(get_current_user), db: Session = Depends(get_d
     used = sum(m.size_bytes or 0 for m in db.query(MediaFile).filter(MediaFile.owner_id == user.id).all())
     wk = (db.query(StreamingWorker).filter(StreamingWorker.status == "LIVE").first())
     errors = db.query(StreamEvent).filter(StreamEvent.level == "error").order_by(StreamEvent.created_at.desc()).limit(10).all()
+    dash = cap.capacity_dashboard(db)
     return {"total_streams": len(streams), "live_streams": len(live),
+            "configured_streams": dash["configured_streams"], "active_streams": dash["active_streams"],
+            "queued_streams": dash["queued_streams"], "available_slots": dash["available_slots"],
+            "concurrent_limit": dash["limit"], "cloud_server_count": dash["cloud_servers"],
+            "cpu_utilization_pct": dash["cpu_utilization_pct"], "ram_utilization_pct": dash["ram_utilization_pct"],
+            "total_outbound_kbps": dash["total_outbound_kbps"],
+            "estimated_monthly_expenditure_usd": dash["estimated_monthly_expenditure_usd"],
             "offline_streams": len([s for s in streams if s.state == "STOPPED"]),
             "failed_streams": len([s for s in streams if s.state == "FAILED"]),
             "current_bitrate_kbps": wk.bitrate_kbps if wk else 0, "current_resolution": wk.resolution if wk else "",
@@ -800,8 +824,236 @@ def prometheus_metrics(db: Session = Depends(get_db)):
         "# HELP streamvault_worker_restarts_total Worker restarts",
         "# TYPE streamvault_worker_restarts_total counter",
         f"streamvault_worker_restarts_total {sum(w.restart_count or 0 for w in db.query(StreamingWorker).all())}",
+        "# HELP streamvault_streams_queued Queued streams awaiting capacity",
+        "# TYPE streamvault_streams_queued gauge",
+        f"streamvault_streams_queued {db.query(Stream).filter(Stream.state == 'QUEUED', Stream.desired_state == 'RUNNING').count()}",
+        "# HELP streamvault_streams_active Placed streams holding reservations",
+        "# TYPE streamvault_streams_active gauge",
+        f"streamvault_streams_active {len(cap.active_streams(db))}",
+        "# HELP streamvault_concurrent_limit Configured global concurrent-stream limit",
+        "# TYPE streamvault_concurrent_limit gauge",
+        f"streamvault_concurrent_limit {cap.effective_limit(db)}",
+        "# HELP streamvault_cloud_servers_healthy Healthy registered cloud servers",
+        "# TYPE streamvault_cloud_servers_healthy gauge",
+        f"streamvault_cloud_servers_healthy {db.query(CloudServer).filter(CloudServer.status == 'HEALTHY').count()}",
+        "# HELP streamvault_outbound_kbps Total outbound bitrate of live workers",
+        "# TYPE streamvault_outbound_kbps gauge",
+        f"streamvault_outbound_kbps {sum(w.bitrate_kbps or 0 for w in db.query(StreamingWorker).filter(StreamingWorker.status == 'LIVE').all())}",
     ]
     return PlainTextResponse("\n".join(lines) + "\n")
+
+# ---------------- Phase 9 multi-stream capacity / fleet ----------------
+def _worker_authed(req: Request, user) -> bool:
+    """A worker host authenticates with the shared STREAMVAULT_WORKER_TOKEN
+    (X-Worker-Token) over TLS; an admin JWT also works. No token configured
+    => admin JWT only (registration then cannot be done unauthenticated)."""
+    tok = req.headers.get("X-Worker-Token", "")
+    if tok and settings.worker_token and tok == settings.worker_token: return True
+    return bool(user and user.role == "admin")
+
+@router.get("/monitoring/capacity")
+def capacity_view(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Dashboard aggregation (§6). Non-admins see global capacity numbers but
+    only their own queued stream identities."""
+    d = cap.capacity_dashboard(db)
+    if user.role != "admin":
+        own = {s.id for s in db.query(Stream).filter(Stream.owner_id == user.id).all()}
+        d["queued"] = [q for q in d["queued"] if q["id"] in own]
+    return d
+
+@router.get("/admin/capacity/limit")
+def get_limit(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return {"limit": cap.effective_limit(db), "presets": list(cap.PRESET_LIMITS),
+            "env_default": settings.max_concurrent_streams,
+            "active": len(cap.active_streams(db))}
+
+@router.put("/admin/capacity/limit")
+def set_limit(body: dict, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Admin-defined maximum (presets 5/10/25/50 or any sane value). Raising the
+    limit does NOT start anything by itself — the next worker tick re-evaluates
+    capacity and promotes queued streams FIFO."""
+    if user.role != "admin": raise HTTPException(403, "admin required")
+    try: value = int(body.get("limit"))
+    except Exception: raise HTTPException(400, "limit (integer) is required")
+    try: cap.set_effective_limit(db, value)
+    except ValueError as e: raise HTTPException(400, str(e))
+    audit(db, user.id, "capacity.limit.set", "", str(value))
+    record_event(db, stream_id="", user_id=user.id, level="system", kind="capacity_limit_changed",
+                 message=f"global concurrent-stream limit set to {value}; workers will re-evaluate capacity on next tick")
+    return {"limit": cap.effective_limit(db), "active": len(cap.active_streams(db)),
+            "queued": db.query(Stream).filter(Stream.state == "QUEUED", Stream.desired_state == "RUNNING").count()}
+
+@router.get("/cloud/registry-servers")
+def registry_servers(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return {"items": [cap.server_dto(db, s) for s in db.query(CloudServer).order_by(CloudServer.created_at.asc()).all()]}
+
+@router.post("/cloud/servers/register", status_code=201)
+def register_server_endpoint(body: dict, req: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if not _worker_authed(req, user): raise HTTPException(403, "admin JWT or valid X-Worker-Token required")
+    host_id = body.get("host_id") or body.get("worker_host") or ""
+    if not host_id: raise HTTPException(400, "host_id is required")
+    allowed = ("name", "provider", "provider_server_id", "instance_type", "vcpu", "ram_gb", "disk_gb",
+               "disk_mbps", "network_egress_mbps", "monthly_egress_budget_gb", "max_worker_slots",
+               "monthly_cost_usd", "cpu_util_pct", "ram_util_pct", "ffmpeg_process_count")
+    kw = {k: body[k] for k in allowed if k in body}
+    try: s = cap.register_server(db, host_id, **kw)
+    except ValueError as e: raise HTTPException(400, str(e))
+    audit(db, user.id or "worker", "cloud.server.register", s.id, host_id)
+    return cap.server_dto(db, s)
+
+@router.post("/cloud/servers/{server_id}/heartbeat")
+def server_heartbeat_endpoint(server_id: str, body: dict, req: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if not _worker_authed(req, user): raise HTTPException(403, "admin JWT or valid X-Worker-Token required")
+    s = db.get(CloudServer, server_id)
+    if not s: raise HTTPException(404, "server not found")
+    for f in ("cpu_util_pct", "ram_util_pct", "ffmpeg_process_count"):
+        if f in body and body[f] is not None: setattr(s, f, body[f])
+    s.last_heartbeat_at = _now(); s.updated_at = _now()
+    if s.status == "REGISTERING": s.status = "HEALTHY"
+    db.commit()
+    return cap.server_dto(db, s)
+
+@router.post("/cloud/servers/{server_id}/drain")
+def drain_endpoint(server_id: str, body: dict, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if user.role != "admin": raise HTTPException(403, "admin required")
+    s = db.get(CloudServer, server_id)
+    if not s: raise HTTPException(404, "server not found")
+    cap.drain_server(db, s, drain=bool(body.get("draining", True)))
+    audit(db, user.id, "cloud.server.drain", s.id, str(s.draining))
+    return cap.server_dto(db, s)
+
+@router.post("/cloud/servers/sync")
+def sync_servers_endpoint(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Worker discovery: pull the provider's server list into the registry."""
+    if user.role != "admin": raise HTTPException(403, "admin required")
+    provider = get_provider()
+    if hasattr(provider, "list_servers") and provider.name != "local":
+        if not provider.configured(): raise HTTPException(501, "cloud provider not configured")
+    try: return cap.sync_cloud_servers(db, provider)
+    except Exception as e: raise HTTPException(502, f"provider error: {str(e)[:300]}")
+
+def _scale_dto(r: ScaleRequest):
+    return {"id": r.id, "status": r.status, "reason": r.reason, "instance_type": r.instance_type,
+            "estimated_monthly_usd": r.estimated_monthly_usd, "requested_by": r.requested_by,
+            "decided_by": r.decided_by, "provider_server_id": r.provider_server_id,
+            "cloud_server_id": r.cloud_server_id, "error": r.error,
+            "created_at": str(r.created_at) if r.created_at else None}
+
+@router.get("/cloud/scale-requests")
+def list_scale_requests(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if user.role != "admin": raise HTTPException(403, "admin required")
+    rows = db.query(ScaleRequest).order_by(ScaleRequest.created_at.desc()).limit(50).all()
+    return {"items": [_scale_dto(r) for r in rows]}
+
+@router.post("/cloud/scale-requests", status_code=201)
+def create_scale_request_endpoint(body: dict, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Manual demand signal. Creates a PENDING_APPROVAL request only."""
+    if user.role != "admin": raise HTTPException(403, "admin required")
+    r = cap.maybe_request_scaleout(db, (body.get("reason") or "manual request")[:500])
+    if not r:
+        r = ScaleRequest(status="PENDING_APPROVAL", instance_type=body.get("instance_type") or settings.scale_instance_type,
+                         estimated_monthly_usd=float(body.get("estimated_monthly_usd") or 0),
+                         requested_by=user.email, reason=(body.get("reason") or "manual request")[:1000])
+        db.add(r); db.commit(); db.refresh(r)
+    return _scale_dto(r)
+
+@router.post("/cloud/scale-requests/{rid}/approve")
+def approve_scale_request(rid: str, body: dict, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Explicit admin approval = the confirmation provisioning requires.
+    With a configured Hetzner provider this provisions + registers the new
+    server (capacity from the pricing catalog). With the local provider it
+    only records APPROVED — no machine is invented; register the real new
+    worker host when it exists and queued streams will place onto it."""
+    if user.role != "admin": raise HTTPException(403, "admin required")
+    r = db.get(ScaleRequest, rid)
+    if not r: raise HTTPException(404, "scale request not found")
+    if r.status not in ("PENDING_APPROVAL", "APPROVED"): raise HTTPException(409, f"request is {r.status}")
+    r.decided_by = user.email; r.updated_at = _now()
+    provider_name = os.environ.get("STREAMVAULT_CLOUD_PROVIDER", "").lower()
+    if provider_name != "hetzner":
+        r.status = "APPROVED"; db.commit()
+        audit(db, user.id, "cloud.scale.approve", r.id, "approved (local provider: no machine created)")
+        return {**_scale_dto(r), "note": "Approved. Local provider does not create machines — provision/register the new worker host, then queued streams place automatically."}
+    from ..core.cloud import HetznerProvider
+    from ..services.provisioning import provision, ProvisioningError
+    from ..services.cost import estimate as cost_estimate, load_pricing
+    provider = HetznerProvider()
+    if not provider.configured(): raise HTTPException(501, "HCLOUD_TOKEN not configured on server")
+    server_type = body.get("instance_type") or r.instance_type
+    q = cost_estimate(instance_type=server_type, streams=int(body.get("streams") or 1))
+    r.estimated_monthly_usd = q["monthly_total_usd"]; r.instance_type = server_type; r.status = "PROVISIONING"; db.commit()
+    try:
+        result = provision(provider, name=body.get("name") or "streamvault-worker",
+                           server_type=server_type, image=body.get("image") or "ubuntu-24.04",
+                           confirm=True, confirm_monthly_usd=q["monthly_total_usd"],
+                           quote_kwargs={"instance_type": server_type, "streams": int(body.get("streams") or 1)})
+    except ProvisioningError as e:
+        r.status = "FAILED"; r.error = str(e); db.commit(); raise HTTPException(400, str(e))
+    if result.get("state") != "READY":
+        r.status = "FAILED"; r.error = str(result.get("error") or result); db.commit()
+        return {**_scale_dto(r), "provision": result}
+    inst = load_pricing()["instances"].get(server_type, {})
+    srv = cap.register_server(db, f"hetzner:{result['server_id']}", name=body.get("name") or "streamvault-worker",
+                              provider="hetzner", provider_server_id=str(result["server_id"]),
+                              instance_type=server_type, vcpu=inst.get("vcpu", 0), ram_gb=inst.get("ram_gb", 0),
+                              disk_gb=inst.get("disk_gb", 0),
+                              monthly_egress_budget_gb=(inst.get("included_egress_tb", 0) or 0) * 1000,
+                              monthly_cost_usd=q["compute_usd"])
+    r.status = "PROVISIONED"; r.provider_server_id = str(result["server_id"]); r.cloud_server_id = srv.id; db.commit()
+    audit(db, user.id, "cloud.scale.provisioned", r.id, f"server {result['server_id']}")
+    return {**_scale_dto(r), "provision": {"state": result["state"], "ipv4_address": result.get("ipv4_address")}}
+
+@router.post("/cloud/scale-requests/{rid}/reject")
+def reject_scale_request(rid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if user.role != "admin": raise HTTPException(403, "admin required")
+    r = db.get(ScaleRequest, rid)
+    if not r: raise HTTPException(404, "scale request not found")
+    r.status = "REJECTED"; r.decided_by = user.email; r.updated_at = _now(); db.commit()
+    audit(db, user.id, "cloud.scale.reject", r.id, "")
+    return _scale_dto(r)
+
+@router.get("/monitoring/fleet-cost")
+def fleet_cost(servers: str = "cpx41", streams_per_server: int = 1, video_bitrate_kbps: int = 6000,
+               audio_bitrate_kbps: int = 192, storage_gb: float = 50,
+               user: User = Depends(get_current_user)):
+    from ..services.cost import fleet_estimate
+    try: return fleet_estimate(servers=[s.strip() for s in servers.split(",") if s.strip()],
+                               streams_per_server=streams_per_server, video_bitrate_kbps=video_bitrate_kbps,
+                               audio_bitrate_kbps=audio_bitrate_kbps, storage_gb=storage_gb)
+    except ValueError as e: raise HTTPException(400, str(e))
+
+@router.get("/monitoring/benchmarks")
+def list_benchmarks(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rows = db.query(BenchmarkResult).order_by(BenchmarkResult.created_at.desc()).limit(50).all()
+    return {"items": [{"id": b.id, "profile": b.profile, "streams_count": b.streams_count, "cpu_pct": b.cpu_pct,
+                       "ram_mb": b.ram_mb, "avg_bitrate_kbps": b.avg_bitrate_kbps, "network_out_mbps": b.network_out_mbps,
+                       "dropped_frames": b.dropped_frames, "frames": b.frames, "duration_seconds": b.duration_seconds,
+                       "host": b.host, "notes": b.notes, "created_at": str(b.created_at)} for b in rows]}
+
+@router.post("/admin/benchmarks/run", status_code=201)
+def run_benchmark_endpoint(body: dict, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Run a measured FFmpeg benchmark on THIS host (admin only, time-boxed).
+    Results are persisted — capacity profiles must be recalibrated from these,
+    never assumed. Use the smallest representative resolution first."""
+    if user.role != "admin": raise HTTPException(403, "admin required")
+    from ..services.benchmark import run_benchmark
+    profile = body.get("profile") or "720p"
+    streams = int(body.get("streams") or 1)
+    seconds = float(body.get("seconds") or 20)
+    if streams < 1 or streams > 8: raise HTTPException(400, "streams must be 1..8")
+    if seconds < 3 or seconds > 120: raise HTTPException(400, "seconds must be 3..120")
+    try:
+        res = run_benchmark(profile=profile, streams=streams, seconds=seconds)
+    except Exception as e:
+        raise HTTPException(502, f"benchmark failed: {str(e)[:400]}")
+    row = BenchmarkResult(profile=res["profile"], streams_count=res["streams_count"], cpu_pct=res["cpu_pct"],
+                          ram_mb=res["ram_mb"], avg_bitrate_kbps=res["avg_bitrate_kbps"],
+                          network_out_mbps=res["network_out_mbps"], dropped_frames=res["dropped_frames"],
+                          frames=res["frames"], duration_seconds=res["duration_seconds"], host=res["host"],
+                          notes=res["notes"])
+    db.add(row); db.commit(); db.refresh(row)
+    audit(db, user.id, "benchmark.run", row.id, f"{profile}x{streams}")
+    return {"id": row.id, **res}
 
 # ---------------- websockets ----------------
 async def _ws_runner(ws: WebSocket, channel: str, user_id: str):

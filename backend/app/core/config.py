@@ -22,7 +22,9 @@ class Settings:
     fake_ffmpeg: bool = field(default_factory=lambda: os.environ.get("STREAMVAULT_FAKE_FFMPEG", "0") == "1")
     encoder: str = field(default_factory=lambda: os.environ.get("STREAMVAULT_ENCODER", "libx264"))
     cors_origins: list = field(default_factory=lambda: [o.strip() for o in os.environ.get("STREAMVAULT_CORS_ORIGINS", "*").split(",") if o.strip()])
-    max_concurrent_streams: int = field(default_factory=lambda: _int("STREAMVAULT_MAX_CONCURRENT_STREAMS", 3))
+    # Phase 9 multi-stream: initial/default global concurrent-stream limit is 5.
+    # Runtime admin override (SystemSetting "max_concurrent_streams") wins over this env default.
+    max_concurrent_streams: int = field(default_factory=lambda: _int("STREAMVAULT_MAX_CONCURRENT_STREAMS", 5))
     max_resolution: str = field(default_factory=lambda: os.environ.get("STREAMVAULT_MAX_RESOLUTION", "1080p"))
     max_upload_mb: int = field(default_factory=lambda: _int("STREAMVAULT_MAX_UPLOAD_MB", 2048))
     max_storage_gb: int = field(default_factory=lambda: _int("STREAMVAULT_MAX_STORAGE_GB", 100))
@@ -44,6 +46,23 @@ class Settings:
     monthly_budget_usd: float = field(default_factory=lambda: float(os.environ.get("STREAMVAULT_MONTHLY_BUDGET_USD", "0") or 0))
     backup_dir: str = field(default_factory=lambda: os.environ.get("STREAMVAULT_BACKUP_DIR", "./backups"))
     backup_retention: int = field(default_factory=lambda: _int("STREAMVAULT_BACKUP_RETENTION", 7))
+    # --- Phase 9 multi-stream autoscaling ---
+    # Safety headroom: only this fraction of a server's CPU/RAM/network is placable.
+    capacity_headroom: float = field(default_factory=lambda: float(os.environ.get("STREAMVAULT_CAPACITY_HEADROOM", "0.8") or 0.8))
+    server_stale_seconds: int = field(default_factory=lambda: _int("STREAMVAULT_SERVER_STALE_SECONDS", 45))
+    # Local implicit worker-server capacity overrides (0 = auto-detect host).
+    local_server_vcpu: float = field(default_factory=lambda: float(os.environ.get("STREAMVAULT_SERVER_VCPU", "0") or 0))
+    local_server_ram_gb: float = field(default_factory=lambda: float(os.environ.get("STREAMVAULT_SERVER_RAM_GB", "0") or 0))
+    local_server_slots: int = field(default_factory=lambda: _int("STREAMVAULT_SERVER_MAX_SLOTS", 0))  # 0 = effective global limit
+    local_server_egress_mbps: float = field(default_factory=lambda: float(os.environ.get("STREAMVAULT_SERVER_EGRESS_MBPS", "0") or 0))  # 0 = unbounded-ish default in capacity svc
+    local_server_disk_mbps: float = field(default_factory=lambda: float(os.environ.get("STREAMVAULT_SERVER_DISK_MBPS", "0") or 0))
+    # Autoscaling: NEVER auto-provision paid resources silently. When True AND a budget is set,
+    # a PENDING_APPROVAL request is still created first; provisioning requires an admin approval
+    # (or this flag plus an in-budget quote, decided explicitly by the operator who enabled it).
+    auto_provision: bool = field(default_factory=lambda: os.environ.get("STREAMVAULT_AUTO_PROVISION", "0") == "1")
+    scale_instance_type: str = field(default_factory=lambda: os.environ.get("STREAMVAULT_SCALE_INSTANCE_TYPE", "cpx41"))
+    monthly_egress_budget_gb: float = field(default_factory=lambda: float(os.environ.get("STREAMVAULT_MONTHLY_EGRESS_BUDGET_GB", "0") or 0))  # 0 = per-server included only
+    worker_token: str = field(default_factory=lambda: os.environ.get("STREAMVAULT_WORKER_TOKEN", ""))  # shared secret workers present when registering/heartbeating (TLS still required in prod)
 
     def fernet_key(self) -> str:
         if self.encryption_key:

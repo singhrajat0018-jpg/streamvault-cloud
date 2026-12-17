@@ -68,6 +68,13 @@ class Stream(Base):
     last_error = Column(Text, default="")
     yt_status = Column(String, default="")        # RTMPS_CONNECTING|RTMPS_CONNECTED|INGESTING|YOUTUBE_TESTING|YOUTUBE_LIVE|YOUTUBE_ERROR
     yt_broadcast_id = Column(String, default="")
+    # Phase 9 multi-stream placement (NULL assigned_* = not placed / queued)
+    assigned_server_id = Column(String, ForeignKey("cloud_servers.id"), nullable=True, index=True)
+    queued_at = Column(DateTime(timezone=True), nullable=True, index=True)
+    placement_reason = Column(Text, default="")
+    reserved_cpu_cores = Column(Float, default=0)
+    reserved_ram_gb = Column(Float, default=0)
+    reserved_egress_kbps = Column(Float, default=0)
     created_at = Column(DateTime(timezone=True), default=now)
     updated_at = Column(DateTime(timezone=True), default=now, onupdate=now)
     destination = relationship("StreamDestination", uselist=False, cascade="all, delete-orphan")
@@ -124,6 +131,7 @@ class StreamingWorker(Base):
     lease_expires_at = Column(DateTime(timezone=True), nullable=True)
     lease_epoch = Column(Integer, default=0)  # fencing token, incremented on every lease takeover
     restart_count = Column(Integer, default=0)
+    server_id = Column(String, ForeignKey("cloud_servers.id"), nullable=True, index=True)  # Phase 9: hosting cloud server
     frames = Column(Integer, default=0)
     dropped_frames = Column(Integer, default=0)
     bitrate_kbps = Column(Float, default=0)
@@ -208,6 +216,72 @@ class AuditLog(Base):
     detail = Column(Text, default="")
     created_at = Column(DateTime(timezone=True), default=now, index=True)
 
+class CloudServer(Base):
+    """Registered cloud worker host (Phase 9 multi-server orchestration).
+
+    A row is the control plane's knowledge of one machine that can run FFmpeg
+    workers. Worker processes register/heartbeat themselves; the control plane
+    may also register provisioned machines. Placement never targets a server
+    that is draining, failed, decommissioned, or heartbeat-stale."""
+    __tablename__ = "cloud_servers"
+    id = Column(String, primary_key=True, default=uid)
+    name = Column(String, default="")
+    host_id = Column(String, unique=True, index=True, nullable=False)  # worker_host identity presented by the worker
+    provider = Column(String, default="local")          # local | hetzner | ...
+    provider_server_id = Column(String, default="")
+    instance_type = Column(String, default="")
+    status = Column(String, default="REGISTERING", index=True)  # REGISTERING|HEALTHY|DRAINING|FAILED|DECOMMISSIONED
+    draining = Column(Boolean, default=False)
+    vcpu = Column(Float, default=0)
+    ram_gb = Column(Float, default=0)
+    disk_gb = Column(Float, default=0)
+    disk_mbps = Column(Float, default=0)                # sustained read throughput budget, 0 = unchecked
+    network_egress_mbps = Column(Float, default=0)      # uplink budget, 0 = unchecked
+    monthly_egress_budget_gb = Column(Float, default=0) # 0 = provider-included only / unchecked when combined with 0 platform budget
+    max_worker_slots = Column(Integer, default=0)       # 0 = fall back to effective global limit
+    cpu_util_pct = Column(Float, default=0)
+    ram_util_pct = Column(Float, default=0)
+    ffmpeg_process_count = Column(Integer, default=0)
+    monthly_cost_usd = Column(Float, default=0)
+    last_heartbeat_at = Column(DateTime(timezone=True), nullable=True, index=True)
+    created_at = Column(DateTime(timezone=True), default=now)
+    updated_at = Column(DateTime(timezone=True), default=now, onupdate=now)
+
+class ScaleRequest(Base):
+    """Scale-out request. Created automatically on unmet demand, but provisioning
+    paid resources ALWAYS requires an explicit admin approval (or the explicit
+    STREAMVAULT_AUTO_PROVISION opt-in with an in-budget quote)."""
+    __tablename__ = "scale_requests"
+    id = Column(String, primary_key=True, default=uid)
+    status = Column(String, default="PENDING_APPROVAL", index=True)  # PENDING_APPROVAL|APPROVED|REJECTED|PROVISIONING|PROVISIONED|FAILED
+    reason = Column(Text, default="")
+    instance_type = Column(String, default="cpx41")
+    estimated_monthly_usd = Column(Float, default=0)
+    requested_by = Column(String, default="system")
+    decided_by = Column(String, default="")
+    provider_server_id = Column(String, default="")
+    cloud_server_id = Column(String, default="")
+    error = Column(Text, default="")
+    created_at = Column(DateTime(timezone=True), default=now, index=True)
+    updated_at = Column(DateTime(timezone=True), default=now, onupdate=now)
+
+class BenchmarkResult(Base):
+    """Measured FFmpeg capacity benchmark (never assumed)."""
+    __tablename__ = "benchmark_results"
+    id = Column(String, primary_key=True, default=uid)
+    profile = Column(String, default="")
+    streams_count = Column(Integer, default=0)
+    cpu_pct = Column(Float, default=0)          # % of one core x100 summed, or % of host — see notes
+    ram_mb = Column(Float, default=0)
+    avg_bitrate_kbps = Column(Float, default=0)
+    network_out_mbps = Column(Float, default=0)
+    dropped_frames = Column(Integer, default=0)
+    frames = Column(Integer, default=0)
+    duration_seconds = Column(Float, default=0)
+    host = Column(String, default="")
+    notes = Column(Text, default="")
+    created_at = Column(DateTime(timezone=True), default=now, index=True)
+
 __all_models__ = [User, Stream, StreamDestination, StreamCredential, MediaFile, Playlist, PlaylistItem,
                   StreamingWorker, StreamEvent, StreamSchedule, LiveInput, FallbackConfiguration,
-                  UsageRecord, SystemSetting, AuditLog]
+                  UsageRecord, SystemSetting, AuditLog, CloudServer, ScaleRequest, BenchmarkResult]

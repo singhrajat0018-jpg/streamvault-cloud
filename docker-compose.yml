@@ -1,42 +1,118 @@
 name: streamvault
+# Production compose (Phase 9C). Required env: DB_PASS, REDIS_PASS (see .env.example).
+# The API does NOT publish workers: STREAMVAULT_EMBEDDED_WORKER=0 — worker-a owns publishing.
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "3" }
+x-hardening: &hardening
+  restart: unless-stopped
+  logging: *logging
+  security_opt: ["no-new-privileges:true"]
+
 services:
   db:
-    image: postgres:16-alpine
-    environment: { POSTGRES_USER: streamvault, POSTGRES_PASSWORD: "${DB_PASS:-change-me}", POSTGRES_DB: streamvault }
+    <<: *hardening
+    image: postgres:16.4-alpine3.20
+    environment: { POSTGRES_USER: streamvault, POSTGRES_PASSWORD: "${DB_PASS:?DB_PASS required}", POSTGRES_DB: streamvault }
     volumes: ["pgdata:/var/lib/postgresql/data"]
     healthcheck: { test: ["CMD-SHELL", "pg_isready -U streamvault"], interval: 5s, timeout: 3s, retries: 20 }
+    deploy: { resources: { limits: { memory: 1G } } }
+
   redis:
-    image: redis:7-alpine
-    command: ["redis-server", "--appendonly", "yes"]
+    <<: *hardening
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASS:?REDIS_PASS required}"]
     volumes: ["redisdata:/data"]
+    healthcheck: { test: ["CMD", "redis-cli", "-a", "${REDIS_PASS}", "ping"], interval: 10s, timeout: 3s, retries: 10 }
+    deploy: { resources: { limits: { memory: 512M } } }
+
   api:
+    <<: *hardening
     build: { context: backend, dockerfile: ../infrastructure/docker/Dockerfile.backend }
     env_file: [.env]
     environment:
-      STREAMVAULT_DATABASE_URL: postgresql+psycopg2://streamvault:${DB_PASS:-change-me}@db:5432/streamvault
-      STREAMVAULT_REDIS_URL: redis://redis:6379/0
-    depends_on: { db: { condition: service_healthy }, redis: { condition: service_started } }
-    ports: ["${API_PORT:-8000}:8000"]
+      STREAMVAULT_ENV: production
+      STREAMVAULT_EMBEDDED_WORKER: "0"
+      STREAMVAULT_FAKE_FFMPEG: "0"
+      STREAMVAULT_DATABASE_URL: postgresql+psycopg2://streamvault:${DB_PASS}@db:5432/streamvault
+      STREAMVAULT_REDIS_URL: redis://:${REDIS_PASS}@redis:6379/0
+    depends_on: { db: { condition: service_healthy }, redis: { condition: service_healthy } }
+    ports: ["127.0.0.1:${API_PORT:-8000}:8000"]
+    deploy: { resources: { limits: { memory: 1G } } }
+
   scheduler:
+    <<: *hardening
     build: { context: backend, dockerfile: ../infrastructure/docker/Dockerfile.backend }
     env_file: [.env]
+    environment:
+      STREAMVAULT_ENV: production
+      STREAMVAULT_EMBEDDED_WORKER: "0"
+      STREAMVAULT_FAKE_FFMPEG: "0"
+      STREAMVAULT_DATABASE_URL: postgresql+psycopg2://streamvault:${DB_PASS}@db:5432/streamvault
+      STREAMVAULT_REDIS_URL: redis://:${REDIS_PASS}@redis:6379/0
     command: ["python", "-m", "app.scheduler_main"]
     depends_on: [api]
+    deploy: { resources: { limits: { memory: 512M } } }
+
   worker-a:
+    <<: *hardening
     build: { context: backend, dockerfile: ../infrastructure/docker/Dockerfile.worker }
     env_file: [.env]
+    environment:
+      STREAMVAULT_ENV: production
+      STREAMVAULT_FAKE_FFMPEG: "0"
+      STREAMVAULT_WORKER_ID: worker-a-1
+      STREAMVAULT_DATABASE_URL: postgresql+psycopg2://streamvault:${DB_PASS}@db:5432/streamvault
+      STREAMVAULT_REDIS_URL: redis://:${REDIS_PASS}@redis:6379/0
     command: ["python", "-m", "app.worker_main"]
-    depends_on: [api]
-  # Cloud live-input ingest: external cameras/encoders push RTMP here; bridge pushes here too.
+    depends_on: { db: { condition: service_healthy }, redis: { condition: service_healthy } }
+    deploy: { resources: { limits: { memory: 4G, cpus: "4" } } }
+
+  # Optional additional worker host (Phase 9 horizontal scaling). Each worker
+  # registers itself as a CloudServer with its own capacity (set STREAMVAULT_SERVER_*
+  # in .env per deployment/host) and only starts streams placed on it.
+  # Enable after admin approval of a scale-out request:  docker compose --profile scale up -d worker-b
+  worker-b:
+    <<: *hardening
+    profiles: ["scale"]
+    build: { context: backend, dockerfile: ../infrastructure/docker/Dockerfile.worker }
+    env_file: [.env]
+    environment:
+      STREAMVAULT_ENV: production
+      STREAMVAULT_FAKE_FFMPEG: "0"
+      STREAMVAULT_WORKER_ID: worker-b-1
+      STREAMVAULT_DATABASE_URL: postgresql+psycopg2://streamvault:${DB_PASS}@db:5432/streamvault
+      STREAMVAULT_REDIS_URL: redis://:${REDIS_PASS}@redis:6379/0
+    command: ["python", "-m", "app.worker_main"]
+    depends_on: { db: { condition: service_healthy }, redis: { condition: service_healthy } }
+    deploy: { resources: { limits: { memory: 8G, cpus: "8" } } }
+
+  # Cloud live-input ingest (bridge/external encoders push RTMP here).
+  # Firewall 1935 at the host/cloud level to known source IPs where possible (see PHASE_9_SECURITY_AUDIT).
   input-gateway:
-    image: tiangolo/nginx-rtmp:latest
-    ports: ["1935:1935"]   # RTMP ingest
+    <<: *hardening
+    image: tiangolo/nginx-rtmp:1.2.1
+    ports: ["1935:1935"]
     volumes: ["./infrastructure/docker/nginx-rtmp.conf:/etc/nginx/nginx.conf:ro"]
+    deploy: { resources: { limits: { memory: 512M } } }
+
+  monitoring:
+    <<: *hardening
+    image: prom/prometheus:v2.54.1
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=15d"]
+    volumes: ["./infrastructure/docker/prometheus.yml:/etc/prometheus/prometheus.yml:ro", "promdata:/prometheus"]
+    ports: ["127.0.0.1:9090:9090"]
+    depends_on: [api]
+
   proxy:
-    image: nginx:1.27-alpine
+    <<: *hardening
+    image: nginx:1.27.3-alpine
     depends_on: [api]
     ports: ["80:80", "443:443"]
     volumes:
       - ./infrastructure/docker/nginx.conf:/etc/nginx/conf.d/default.conf:ro
-      - certs:/etc/nginx/certs:ro
-volumes: { pgdata: {}, redisdata: {}, certs: {} }
+      - ./infrastructure/docker/proxy-entrypoint.sh:/entrypoint.sh:ro
+      - certs:/etc/nginx/certs
+    entrypoint: ["sh", "/entrypoint.sh"]
+
+volumes: { pgdata: {}, redisdata: {}, certs: {}, promdata: {} }

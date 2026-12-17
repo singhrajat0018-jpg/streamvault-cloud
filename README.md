@@ -45,6 +45,9 @@ encoder; never placeholder secrets.
 | `infrastructure/docker` | Backend + worker images, compose |
 | `docs/` | Architecture, API, Deployment, Security, Operations |
 
+## Phase 9 status (production hardening)
+Implemented & locally tested: production secret fail-fast, Hetzner provisioning service behind an explicit cost-confirmation gate, cost-estimate engine + budget enforcement, hardened Docker/compose (non-root, healthchecks, Prometheus `/metrics`), real-FFmpeg worker hardening (CR-stats reader, OUTPUT_* states, stall watchdog, restart budget, lease fencing, tick reconciliation), YouTube Data API v3 service (OAuth/broadcast/bind/status with INGESTING≠YOUTUBE_LIVE), alerts engine + webhook, backup service. **Not executed** (no Docker/cloud/YouTube credentials on the dev machine): Docker builds, cloud deployment, real YouTube broadcast, physical PC-shutdown test, cloud reboot, 24-hour soak (a real 90-second FFmpeg soak passed — see `docs/reports/24_HOUR_SOAK_TEST.md`). Full matrix: `docs/PHASE_9_ACCEPTANCE_REPORT.md`; audit: `docs/PHASE_9_AUDIT.md`.
+
 ## Honesty rules enforced by this codebase
 
 - A stream shows **LIVE** only after the worker confirms advancing output frames.

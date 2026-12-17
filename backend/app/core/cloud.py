@@ -8,10 +8,26 @@ import httpx
 from .config import settings
 
 class CloudProvider:
+    """Provider abstraction (Phase 9 multi-server). Implementations must never
+    create paid resources implicitly — provisioning goes through
+    services/provisioning.py's confirmation + budget gate."""
     name = "abstract"
     def worker_capacity(self): return {"max_streams": settings.max_concurrent_streams}
     def register_worker(self, worker_id): return {"worker_id": worker_id, "provider": self.name, "ok": True}
     def configured(self) -> bool: return True
+    # --- fleet surface (default: unsupported, honestly) ---
+    def list_servers(self): return []
+    def get_server(self, server_id): raise NotImplementedError("provider does not expose servers")
+    def create_server(self, **kw): raise NotImplementedError("provider does not provision servers")
+    def delete_server(self, server_id): raise NotImplementedError("provider does not delete servers")
+    def reboot_server(self, server_id): raise NotImplementedError("provider does not reboot servers")
+    def server_health(self, server_id) -> dict:
+        try:
+            s = self.get_server(server_id)
+            return {"provider_server_id": str(server_id), "status": s.get("status", "unknown"),
+                    "healthy": (s.get("status") or "") == "running"}
+        except Exception as e:
+            return {"provider_server_id": str(server_id), "status": "unreachable", "healthy": False, "error": str(e)[:200]}
 
 class LocalProvider(CloudProvider):
     name = "local-docker-worker"
@@ -49,6 +65,7 @@ class HetznerProvider(CloudProvider):
         return self._req("POST", "/servers", json=payload)
     def delete_server(self, server_id): return self._req("DELETE", f"/servers/{server_id}")
     def reboot_server(self, server_id): return self._req("POST", f"/servers/{server_id}/actions/reboot")
+    def poweroff_server(self, server_id): return self._req("POST", f"/servers/{server_id}/actions/poweroff")
     def server_metrics(self, server_id, typ="cpu", start=None, end=None):
         params = {"type": typ}
         if start: params["start"] = start

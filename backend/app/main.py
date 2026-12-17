@@ -58,6 +58,9 @@ async def lifespan(app):
         # Production: set 0 on the API and run worker_main separately (docker-compose).
         supervisor.start_background()   # reconcile() runs first inside run_forever
         _scheduler_loop()
+    elif settings.env == "production":
+        # Pure control plane: place streams onto registered worker servers, never spawn here.
+        supervisor.register_self = False
     yield
 
 app = FastAPI(title="STREAMVAULT CLOUD API", version="1.0.0", lifespan=lifespan)

@@ -2,6 +2,7 @@
   "name": "streamvault-cloud-desktop",
   "version": "1.0.0",
   "description": "STREAMVAULT CLOUD control center — cloud 24/7 live streaming management",
+  "author": { "name": "StreamVault Cloud", "email": "ops@streamvault.cloud" },
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",
@@ -15,7 +16,7 @@
     "productName": "StreamVault Cloud",
     "directories": { "output": "release" },
     "files": ["dist/**", "electron/**"],
-    "win": { "target": "nsis", "signAndEditExecutable": false },
+    "win": { "target": "nsis", "signAndEditExecutable": false, "icon": "build/icon.ico" },
     "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true }
   },
   "dependencies": {
