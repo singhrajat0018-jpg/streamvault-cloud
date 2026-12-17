@@ -7,7 +7,10 @@ from .services.events import record_event
 
 if __name__ == "__main__":
     validate_for_production()
-    init_db()
+    from .core.local_runtime import init_local_runtime
+    from .core.paths import LocalPaths
+    _info = init_local_runtime()
+    init_db(backups_dir=LocalPaths().backups_dir if _info.get("local") else "")
     while True:
         db = SessionLocal()
         try: run_due_schedules(db, None, record_event)

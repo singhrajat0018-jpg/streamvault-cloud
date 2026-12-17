@@ -19,9 +19,17 @@ def verify_password(pw: str, stored: str) -> bool:
         return False
 
 # --- credential encryption (stream keys, OAuth tokens) ---
-_fernet = Fernet(settings.fernet_key().encode())
-def encrypt_secret(plain: str) -> str: return _fernet.encrypt(plain.encode()).decode()
-def decrypt_secret(cipher: str) -> str: return _fernet.decrypt(cipher.encode()).decode()
+# Lazy Fernet: local-runtime init (Phase 2) installs generated local keys into
+# settings AFTER import; caching by key value makes the new key take effect.
+_fernet_cache = {}
+def _get_fernet() -> Fernet:
+    key = settings.fernet_key()
+    f = _fernet_cache.get(key)
+    if f is None:
+        f = Fernet(key.encode()); _fernet_cache.clear(); _fernet_cache[key] = f
+    return f
+def encrypt_secret(plain: str) -> str: return _get_fernet().encrypt(plain.encode()).decode()
+def decrypt_secret(cipher: str) -> str: return _get_fernet().decrypt(cipher.encode()).decode()
 def mask_secret() -> str: return "••••••••"
 
 # --- JWT ---

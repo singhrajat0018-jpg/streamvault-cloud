@@ -6,6 +6,7 @@ Playlists: POST/GET/PATCH/DELETE /playlists, PUT /playlists/{id}/items (ordered 
 Schedules: POST/GET/PATCH/DELETE /schedules
 Inputs: POST/GET /inputs, GET /inputs/{id}/status, POST /inputs/{id}/heartbeat (bridge token)
 Monitoring: GET /monitoring/overview, /monitoring/streams/{id}, /monitoring/workers, /monitoring/logs
+Phase 9 multi-stream: GET /monitoring/capacity (dashboard) · GET/PUT /admin/capacity/limit (admin) · GET /cloud/registry-servers, POST /cloud/servers/register|{id}/heartbeat (worker token/admin), POST /cloud/servers/{id}/drain (admin), POST /cloud/servers/sync (admin) · GET/POST /cloud/scale-requests, POST /cloud/scale-requests/{id}/approve|reject (admin) · GET /monitoring/fleet-cost, GET /monitoring/benchmarks, POST /admin/benchmarks/run (admin) · Stream start returns {queued:true, reason} instead of rejecting when the global limit/capacity is full — queued streams promote FIFO. See docs/PHASE9_MULTISTREAM.md
 Health: GET /health, /health/ffmpeg
 WebSockets: /ws/streams/{id}?token=…, /ws/system?token=…
 All errors: `{detail, code}`. Pagination: `?limit=&offset=`. Stream keys are write-only.

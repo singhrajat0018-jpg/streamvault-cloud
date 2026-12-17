@@ -16,10 +16,18 @@ def _add(table, col):
     if col.name not in _cols(table):
         op.add_column(table, col)
 
+def _has_index(name):
+    insp = sa.inspect(op.get_bind())
+    for t in insp.get_table_names():
+        if any(ix["name"] == name for ix in insp.get_indexes(t)): return True
+    return False
+
 def upgrade():
-    if _has_table("cloud_servers"):
-        return  # fresh DB: 0001 create_all already built current schema
-    op.create_table("cloud_servers",
+    # Object-level idempotent (Phase 2 hardening): a mid-era DB may already have
+    # cloud_servers (created by a later create_all) while still missing the
+    # streams/workers columns — an early return here would skip those columns.
+    if not _has_table("cloud_servers"):
+        op.create_table("cloud_servers",
         sa.Column("id", sa.String(), primary_key=True),
         sa.Column("name", sa.String()),
         sa.Column("host_id", sa.String(), nullable=False, unique=True),
@@ -43,16 +51,19 @@ def upgrade():
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=True),
     )
-    op.create_index("ix_cloud_servers_status", "cloud_servers", ["status"])
-    op.create_index("ix_cloud_servers_last_heartbeat_at", "cloud_servers", ["last_heartbeat_at"])
-    op.add_column("streams", sa.Column("assigned_server_id", sa.String(), nullable=True))
-    op.add_column("streams", sa.Column("queued_at", sa.DateTime(timezone=True), nullable=True))
-    op.add_column("streams", sa.Column("placement_reason", sa.Text(), nullable=True, server_default=""))
-    op.add_column("streams", sa.Column("reserved_cpu_cores", sa.Float(), nullable=True, server_default="0"))
-    op.add_column("streams", sa.Column("reserved_ram_gb", sa.Float(), nullable=True, server_default="0"))
-    op.add_column("streams", sa.Column("reserved_egress_kbps", sa.Float(), nullable=True, server_default="0"))
-    op.add_column("streaming_workers", sa.Column("server_id", sa.String(), nullable=True))
-    op.create_table("scale_requests",
+    if not _has_index("ix_cloud_servers_status"):
+        op.create_index("ix_cloud_servers_status", "cloud_servers", ["status"])
+    if not _has_index("ix_cloud_servers_last_heartbeat_at"):
+        op.create_index("ix_cloud_servers_last_heartbeat_at", "cloud_servers", ["last_heartbeat_at"])
+    _add("streams", sa.Column("assigned_server_id", sa.String(), nullable=True))
+    _add("streams", sa.Column("queued_at", sa.DateTime(timezone=True), nullable=True))
+    _add("streams", sa.Column("placement_reason", sa.Text(), nullable=True, server_default=""))
+    _add("streams", sa.Column("reserved_cpu_cores", sa.Float(), nullable=True, server_default="0"))
+    _add("streams", sa.Column("reserved_ram_gb", sa.Float(), nullable=True, server_default="0"))
+    _add("streams", sa.Column("reserved_egress_kbps", sa.Float(), nullable=True, server_default="0"))
+    _add("streaming_workers", sa.Column("server_id", sa.String(), nullable=True))
+    if not _has_table("scale_requests"):
+        op.create_table("scale_requests",
         sa.Column("id", sa.String(), primary_key=True),
         sa.Column("status", sa.String(), server_default="PENDING_APPROVAL"),
         sa.Column("reason", sa.Text(), server_default=""),
@@ -66,8 +77,10 @@ def upgrade():
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=True),
     )
-    op.create_index("ix_scale_requests_status", "scale_requests", ["status"])
-    op.create_table("benchmark_results",
+    if not _has_index("ix_scale_requests_status"):
+        op.create_index("ix_scale_requests_status", "scale_requests", ["status"])
+    if not _has_table("benchmark_results"):
+        op.create_table("benchmark_results",
         sa.Column("id", sa.String(), primary_key=True),
         sa.Column("profile", sa.String(), server_default=""),
         sa.Column("streams_count", sa.Integer(), server_default="0"),

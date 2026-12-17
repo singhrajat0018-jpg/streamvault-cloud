@@ -52,7 +52,10 @@ def _scheduler_loop():
 
 @asynccontextmanager
 async def lifespan(app):
-    init_db()
+    from .core.local_runtime import init_local_runtime
+    from .core.paths import LocalPaths
+    _info = init_local_runtime()
+    init_db(backups_dir=LocalPaths().backups_dir if _info.get("local") else "")
     if os.environ.get("STREAMVAULT_EMBEDDED_WORKER", "1") == "1":
         # Local/dev single-host mode: control plane also hosts workers.
         # Production: set 0 on the API and run worker_main separately (docker-compose).

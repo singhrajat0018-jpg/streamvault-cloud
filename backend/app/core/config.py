@@ -63,6 +63,27 @@ class Settings:
     scale_instance_type: str = field(default_factory=lambda: os.environ.get("STREAMVAULT_SCALE_INSTANCE_TYPE", "cpx41"))
     monthly_egress_budget_gb: float = field(default_factory=lambda: float(os.environ.get("STREAMVAULT_MONTHLY_EGRESS_BUDGET_GB", "0") or 0))  # 0 = per-server included only
     worker_token: str = field(default_factory=lambda: os.environ.get("STREAMVAULT_WORKER_TOKEN", ""))  # shared secret workers present when registering/heartbeating (TLS still required in prod)
+    # --- Phase 2 local-pc profile ---
+    profile: str = field(default_factory=lambda: os.environ.get("STREAMVAULT_PROFILE", ""))  # local-pc | cloud | development (derived when empty)
+    tools_dir: str = field(default_factory=lambda: os.environ.get("STREAMVAULT_TOOLS_DIR", ""))
+
+    def resolved_profile(self) -> str:
+        """local-pc | cloud | development. Explicit env wins; production implies
+        cloud; anything else is development (existing single-host dev mode)."""
+        p = (self.profile or "").strip().lower()
+        if p in ("local-pc", "localpc", "pc"): return "local-pc"
+        if p in ("cloud", "production"): return "cloud"
+        if p: return p
+        return "cloud" if self.env == "production" else "development"
+
+    def is_local_pc(self) -> bool: return self.resolved_profile() == "local-pc"
+
+    def apply_local_secrets(self, *, app_secret: str = "", encryption_key: str = "") -> None:
+        """Install generated local secrets (Phase 2). Called by local-runtime
+        init BEFORE any credential use; security._fernet is lazy so the new
+        Fernet key takes effect immediately."""
+        if app_secret: self.secret_key = app_secret
+        if encryption_key: self.encryption_key = encryption_key
 
     def fernet_key(self) -> str:
         if self.encryption_key:
@@ -97,6 +118,26 @@ def validate_for_production(s: Settings = settings):
         problems.append("embedded worker must be disabled on the API in production (STREAMVAULT_EMBEDDED_WORKER=0); worker_main owns publishing")
     if problems:
         raise RuntimeError("StreamVault production configuration invalid:\n- " + "\n- ".join(problems))
+
+def validate_for_local(s: Settings = settings):
+    """Fail fast for the local-pc profile (Phase 2). SQLite is REQUIRED here
+    (no PostgreSQL/Redis/S3 needed); fake FFmpeg and bare binary names are
+    forbidden — the eventual service must use validated absolute paths."""
+    if not s.is_local_pc():
+        return
+    problems = []
+    if s.fake_ffmpeg: problems.append("STREAMVAULT_FAKE_FFMPEG must be 0 in the local-pc profile")
+    if not s.database_url.startswith("sqlite"): problems.append("local-pc profile requires SQLite (STREAMVAULT_DATABASE_URL=sqlite:///<data-root>/database/streamvault.db)")
+    if s.storage_backend != "local": problems.append("local-pc profile requires STREAMVAULT_STORAGE_BACKEND=local (no S3)")
+    if s.redis_url: problems.append("local-pc profile must not configure Redis (in-process broker only)")
+    if os.path.exists(s.ffmpeg_bin) and not os.path.isabs(s.ffmpeg_bin):
+        problems.append("STREAMVAULT_FFMPEG_BIN must be absolute in local-pc (installer-bundled path)")
+    elif not os.path.isabs(s.ffmpeg_bin):
+        problems.append("STREAMVAULT_FFMPEG_BIN must be an absolute path in local-pc (set by installer/service config; bare 'ffmpeg' relies on the user's PATH)")
+    if not os.path.isabs(s.ffprobe_bin):
+        problems.append("STREAMVAULT_FFPROBE_BIN must be an absolute path in local-pc")
+    if problems:
+        raise RuntimeError("StreamVault local-pc configuration invalid:\n- " + "\n- ".join(problems))
 
 RES_RANK = {"480p": 480, "720p": 720, "1080p": 1080, "2160p": 2160, "4k": 2160}
 PROFILES = {

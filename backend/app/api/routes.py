@@ -115,6 +115,17 @@ def upsert_destination(db, stream, dest_in: DestinationIn):
 @router.get("/health")
 def health(): return {"status": "ok", "service": "streamvault-api", "env": settings.env}
 
+@router.get("/service/status")
+def service_status(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Phase 3: Windows-service status for the dashboard. In dev/embedded mode
+    reports the API process itself; under the service it reports the SCM core."""
+    from ..core.service_status import get_status
+    st = get_status()
+    return {**st, "workers_alive": sum(1 for w in supervisor.workers.values() if w.alive),
+            "workers_total": len(supervisor.workers),
+            "active_streams": len(cap.active_streams(db)),
+            "profile": settings.resolved_profile()}
+
 @router.get("/health/ffmpeg")
 def health_ffmpeg(): return {"available": ffmpeg_available(), "version": ffmpeg_version(), "fake": settings.fake_ffmpeg}
 
@@ -292,6 +303,12 @@ def delete_stream(sid: str, user: User = Depends(get_current_user), db: Session 
     s = own_stream(db, sid, user)
     if s.desired_state == "RUNNING":
         s.desired_state = "STOPPED"; db.commit(); supervisor.stop_stream(db, s)
+    # FK enforcement (Phase 2 SQLite hardening) exposes orphan-prone children:
+    # remove dependent rows explicitly before the stream. Media/playlists are
+    # NOT deleted (shared library rows; only this stream's own records go).
+    from ..models import FallbackConfiguration as _FB
+    for _m in (StreamingWorker, StreamEvent, StreamSchedule, _FB, StreamDestination, StreamCredential):
+        db.query(_m).filter(_m.stream_id == s.id).delete(synchronize_session=False)
     audit(db, user.id, "stream.delete", s.id, s.name); db.delete(s); db.commit(); return {"ok": True}
 
 @router.post("/streams/{sid}/start")

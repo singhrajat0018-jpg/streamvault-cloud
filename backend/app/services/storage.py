@@ -15,6 +15,14 @@ class Storage:
                                     aws_access_key_id=os.environ.get("STREAMVAULT_S3_ACCESS_KEY") or None,
                                     aws_secret_access_key=os.environ.get("STREAMVAULT_S3_SECRET_KEY") or None)
 
+    def reconfigure(self, root: str) -> None:
+        """Point the local backend at a new root (Phase 2 local-runtime init:
+        ProgramData media dir). Cloud/S3 config is unaffected."""
+        self.backend = "local"
+        self.root = os.path.abspath(root)
+        os.makedirs(self.root, exist_ok=True)
+        settings.local_storage_dir = self.root
+
     def _path(self, key): return os.path.join(self.root, key)
 
     def put(self, key: str, data: bytes):

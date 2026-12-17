@@ -371,6 +371,8 @@ def maybe_request_scaleout(db, reason: str = "") -> ScaleRequest | None:
     """Create (deduped) a PENDING_APPROVAL scale request when desired demand
     exceeds placed capacity and the global limit allows more streams.
     NEVER provisions anything — approval lives in the API/provisioning flow."""
+    if settings.is_local_pc():
+        return None  # local edition: no cloud machines to provision (Phase 2)
     queued = db.query(Stream).filter(Stream.desired_state == "RUNNING",
                                      Stream.assigned_server_id.is_(None),
                                      Stream.state == "QUEUED").count()

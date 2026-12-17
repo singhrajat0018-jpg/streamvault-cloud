@@ -6,7 +6,10 @@ import signal
 
 if __name__ == "__main__":
     validate_for_production()
-    init_db()
+    from .core.local_runtime import init_local_runtime
+    from .core.paths import LocalPaths
+    _info = init_local_runtime()
+    init_db(backups_dir=LocalPaths().backups_dir if _info.get("local") else "")
     _sup = Supervisor()
     def _stop(sig, frame):
         _sup._stop.set()
