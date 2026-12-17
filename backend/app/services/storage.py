@@ -6,8 +6,9 @@ class Storage:
     def __init__(self):
         self.backend = settings.storage_backend
         self.root = settings.local_storage_dir
-        if self.backend == "local":
-            os.makedirs(self.root, exist_ok=True)
+        # No import-time filesystem access: the process cwd under a Windows
+        # service is System32, where creating ./data would fail. Directory
+        # creation happens explicitly via reconfigure() / per-file in put().
         self._s3 = None
         if self.backend == "s3":
             import boto3

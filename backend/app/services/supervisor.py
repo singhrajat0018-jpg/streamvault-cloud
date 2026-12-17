@@ -4,7 +4,7 @@ import os, json, tempfile, threading, time, socket, signal
 from datetime import datetime, timezone, timedelta
 
 from ..core.config import settings, effective_worker_id
-from ..core.database import SessionLocal
+from ..core.database import SessionLocal, commit_with_retry
 from ..core.security import decrypt_secret, scrub
 from ..core.broker import broker
 from ..models import Stream, StreamDestination, StreamCredential, MediaFile, PlaylistItem, StreamingWorker, LiveInput
@@ -14,6 +14,10 @@ from ..streaming.state_machine import can_transition
 from .storage import storage
 from .events import record_event
 from . import capacity as cap
+
+def _commit(session):
+    """Commit with retry for transient 'database is locked' (multi-process SQLite on /data)."""
+    commit_with_retry(session)
 
 class CapacityQueued(RuntimeError):
     """Stream could not be placed now (over global limit or no server fits).
@@ -67,14 +71,14 @@ class Supervisor:
         row.lease_epoch = (row.lease_epoch or 0) + 1  # fencing token: stale owners' callbacks are ignored
         row.lease_expires_at = now + timedelta(seconds=settings.lease_seconds)
         row.last_heartbeat_at = now
-        db.commit(); db.refresh(row)
+        _commit(db); db.refresh(row)
         return row
 
     def release_lease(self, db, stream_id, status="STOPPED"):
         row = (db.query(StreamingWorker).filter(StreamingWorker.stream_id == stream_id)
                .order_by(StreamingWorker.started_at.desc()).first())
         if row:
-            row.status = status; row.lease_expires_at = _now(); row.last_heartbeat_at = _now(); db.commit()
+            row.status = status; row.lease_expires_at = _now(); row.last_heartbeat_at = _now(); _commit(db)
 
     # ---------- state helper ----------
     def _set_state(self, db, stream, nxt, *, error=""):
@@ -84,7 +88,7 @@ class Supervisor:
             stream.state = nxt  # supervisor is authoritative for recovery paths; API uses strict machine
         if error: stream.last_error = error[:1000]
         stream.last_heartbeat_at = _now(); stream.updated_at = _now()
-        db.commit()
+        _commit(db)
 
     # ---------- source resolution ----------
     def _resolve(self, db, stream, source_kind):
@@ -254,7 +258,7 @@ class Supervisor:
                         wk.bitrate_kbps = st.get("bitrate_kbps", 0); wk.resolution = f"{w}x{h}"
                         wk.last_heartbeat_at = _now(); wk.status = "LIVE"
                         wk.lease_expires_at = _now() + timedelta(seconds=settings.lease_seconds)
-                    sdb.commit()
+                    _commit(sdb)
                     broker.publish(f"stream:{sid}", {"type": "metrics", "stream_id": sid, "state": (s.state if s else ""),
                                                      "frames": st.get("frames"), "fps": st.get("fps"), "bitrate_kbps": st.get("bitrate_kbps")})
                 except Exception: pass
@@ -276,7 +280,7 @@ class Supervisor:
                         if wk: wk.error_history = json.dumps(hist[-10:])
                         s.last_error = scrub("\n".join(lines[-5:]), key)[:800]
                         s.last_successful_reconnect_at = s.last_successful_reconnect_at  # unchanged until frames resume
-                        sdb.commit()
+                        _commit(sdb)
                         attempt = (wk.restart_count if wk else 1)
                         # terminal failure: rejected credentials or restart budget exhausted — never loop forever (audit C4)
                         now_ts = time.time()
@@ -286,14 +290,14 @@ class Supervisor:
                             s.state = "FAILED"; s.desired_state = "STOPPED"
                             s.assigned_server_id = None; s.reserved_cpu_cores = 0; s.reserved_ram_gb = 0; s.reserved_egress_kbps = 0
                             s.last_error = "destination rejected the stream key (auth/handshake failure) — fix the key, then start again"
-                            sdb.commit()
+                            _commit(sdb)
                             record_event(sdb, stream_id=sid, level="error", kind="destination_failed",
                                          message="YouTube/RTMPS rejected credentials; not restarting. Correct the stream key, then start the stream.", secrets=[key])
                         elif len(times) > settings.max_restarts_per_hour:
                             s.state = "FAILED"; s.desired_state = "STOPPED"
                             s.assigned_server_id = None; s.reserved_cpu_cores = 0; s.reserved_ram_gb = 0; s.reserved_egress_kbps = 0
                             s.last_error = f"restart budget exhausted ({settings.max_restarts_per_hour}/h) — manual start required after cooldown"
-                            sdb.commit()
+                            _commit(sdb)
                             record_event(sdb, stream_id=sid, level="error", kind="restart_budget_exhausted",
                                          message=f"worker restart budget exceeded ({len(times)} restarts in 1h); stream marked FAILED. Operator action required.", secrets=[key])
                         else:
@@ -302,7 +306,7 @@ class Supervisor:
                             record_event(sdb, stream_id=sid, level="error", kind="worker_exited",
                                          message=f"ffmpeg exited rc={rc}; restart #{attempt} in {delay}s. tail: {s.last_error}", secrets=[key])
                     elif s:
-                        s.state = "STOPPED"; sdb.commit()
+                        s.state = "STOPPED"; _commit(sdb)
                 except Exception: pass
                 finally: sdb.close()
 
@@ -315,7 +319,7 @@ class Supervisor:
             worker = FFmpegWorker(stream.id, on_metrics, on_exit, on_log)
             pid = worker.start(argv, secrets=[key])
             self.workers[stream.id] = worker
-            row.process_pid = pid; row.server_id = stream.assigned_server_id or self.server_id; db.commit()
+            row.process_pid = pid; row.server_id = stream.assigned_server_id or self.server_id; _commit(db)
             return {"already_running": False, "pid": pid, "source": stream.current_source}
 
     def stop_stream(self, db, stream):
@@ -331,7 +335,7 @@ class Supervisor:
     def restart_stream(self, db, stream):
         src = stream.current_source
         self.stop_stream(db, stream)
-        stream.state = "QUEUED"; db.commit()
+        stream.state = "QUEUED"; _commit(db)
         try:
             return self.start_stream(db, stream, source_kind=("fallback" if src == "fallback" else None))
         except CapacityQueued as e:
@@ -384,14 +388,14 @@ class Supervisor:
                     # keep desired RUNNING; swap source in-process
                     w = self.workers.pop(s.id, None)
                     if w: w.stop()
-                    s.current_source = "fallback"; db.commit()
+                    s.current_source = "fallback"; _commit(db)
                     try: self.start_stream(db, s, source_kind="fallback")
                     except Exception as e: record_event(db, stream_id=s.id, level="error", kind="fallback_failed", message=str(e)[:500])
                 elif fresh and s.current_source == "fallback":
                     record_event(db, stream_id=s.id, level="info", kind="input_restored", message="live input restored — switching back to primary")
                     w = self.workers.pop(s.id, None)
                     if w: w.stop()
-                    s.current_source = "live"; db.commit()
+                    s.current_source = "live"; _commit(db)
                     try: self.start_stream(db, s, source_kind="live")
                     except Exception as e: record_event(db, stream_id=s.id, level="error", kind="restore_failed", message=str(e)[:500])
             self._reconcile_desired(db)
@@ -401,7 +405,7 @@ class Supervisor:
                 wk = (db.query(StreamingWorker).filter(StreamingWorker.stream_id == sid)
                       .order_by(StreamingWorker.started_at.desc()).first())
                 if wk and w.alive:
-                    wk.last_heartbeat_at = _now(); wk.lease_expires_at = _now() + timedelta(seconds=settings.lease_seconds); db.commit()
+                    wk.last_heartbeat_at = _now(); wk.lease_expires_at = _now() + timedelta(seconds=settings.lease_seconds); _commit(db)
         finally: db.close()
 
     def _reconcile_desired(self, db):
@@ -441,7 +445,7 @@ class Supervisor:
                 if s.id not in self.workers:
                     srv = db.get(cap.CloudServer, s.assigned_server_id)
                     if srv and srv.host_id == self.host:
-                        cap.release_placement(db, s); s.state = "STOPPED"; db.commit()
+                        cap.release_placement(db, s); s.state = "STOPPED"; _commit(db)
 
     def _stall_watchdog(self, db):
         """No advancing frames while supposedly LIVE => classify OUTPUT_STALLED, recycle the process once."""
@@ -457,7 +461,7 @@ class Supervisor:
                 self.workers.pop(sid, None)
                 try: w.stop()
                 except Exception: pass
-                s.state = "RECONNECTING"; db.commit()
+                s.state = "RECONNECTING"; _commit(db)
                 self._restart_at[sid] = (time.time() + 5, 1)
 
     def _reap_stale_pid(self, db, stream_id):

@@ -61,34 +61,49 @@ if __name__ == "__main__":
 
             def SvcStop(self):
                 self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING)
-                servicemanager.LogInfoEvent("StreamVault: stop requested by SCM")
+                self._log("info", "StreamVault: stop requested by SCM")
                 if self._core: self._core.request_stop()
 
             def SvcShutdown(self):
                 self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING)
-                servicemanager.LogInfoEvent("StreamVault: shutdown requested by SCM/OS")
+                self._log("info", "StreamVault: shutdown requested by SCM/OS")
                 if self._core: self._core.request_stop()
 
+            def _log(self, level, msg):
+                try:
+                    if level == "info": servicemanager.LogInfoEvent(msg)
+                    elif level == "error": servicemanager.LogErrorMsg(msg)
+                    elif level == "warning": servicemanager.LogWarningMsg(msg)
+                except Exception:
+                    pass  # event source may be unregistered; never kill the service over logging
+
             def SvcDoRun(self):
-                servicemanager.LogInfoEvent("StreamVault: starting")
-                self.ReportServiceStatus(win32service.SERVICE_START_PENDING, 120000)
+                self._log("info", "StreamVault: starting")
+                self.ReportServiceStatus(win32service.SERVICE_START_PENDING, waitHint=120000)
                 try:
                     from app.service_core import StreamVaultServiceCore
                     port = int(_cfg.get("api_port") or os.environ.get("STREAMVAULT_API_PORT", "8000") or 8000)
                     self._core = StreamVaultServiceCore(api_port=port)
                     st = self._core.start()
                     self.ReportServiceStatus(win32service.SERVICE_RUNNING)
-                    servicemanager.LogInfoEvent("StreamVault: RUNNING status=%s" % (st or {}))
+                    self._log("info", "StreamVault: RUNNING status=%s" % (st or {}))
                     try:
                         self._core.wait_for_stop()
                     finally:
                         self._core.stop()
-                        servicemanager.LogInfoEvent("StreamVault: stopped")
+                        self._log("info", "StreamVault: stopped")
                 except Exception as exc:
                     import traceback
                     tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-2000:]
-                    servicemanager.LogErrorMsg("StreamVault service start failed: %r" % exc)
-                    servicemanager.LogErrorMsg("Stack: %s" % tb)
+                    self._log("error", "StreamVault service start failed: %r" % exc)
+                    self._log("error", "Stack: %s" % tb)
+                    try:
+                        from app.core.paths import LocalPaths
+                        os.makedirs(LocalPaths().p("runtime"), exist_ok=True)
+                        with open(LocalPaths().p("runtime", "service-crash.log"), "a", encoding="utf-8") as f:
+                            f.write("SvcDoRun failed: %r\n%s\n" % (exc, tb))
+                    except Exception:
+                        pass
                     self.ReportServiceStatus(win32service.SERVICE_STOPPED, win32service.SERVICE_NONCRITICAL_ERROR, 0)
                     raise
 

@@ -45,9 +45,19 @@ class StreamVaultServiceCore:
         from .core.local_runtime import init_local_runtime
         from .core.paths import LocalPaths
         from .core.database import init_db
-        info = init_local_runtime()
         paths = LocalPaths()
-        # structured file logging (append; secrets never logged by handlers here)
+        def _crash(msg):
+            try:
+                os.makedirs(paths.p("runtime"), exist_ok=True)
+                with open(paths.p("runtime", "service-crash.log"), "a", encoding="utf-8") as f:
+                    f.write(msg + "\n")
+            except Exception:
+                pass
+        try:
+            info = init_local_runtime()
+        except Exception as e:
+            _crash("init_local_runtime failed: %r" % e)
+            raise
         try:
             os.makedirs(paths.logs_dir, exist_ok=True)
             fh = logging.FileHandler(os.path.join(paths.logs_dir, "service.log"), encoding="utf-8")
@@ -55,12 +65,18 @@ class StreamVaultServiceCore:
             logging.getLogger().addHandler(fh)
         except Exception:
             pass
-        init_db(backups_dir=paths.backups_dir)
+        try:
+            init_db(backups_dir=paths.backups_dir)
+        except Exception as e:
+            _crash("init_db failed: %r" % e)
+            raise
         self._write_status("STARTING", profile=info.get("profile"))
+        _crash("stage: after_starting")
 
         from .services.supervisor import supervisor
         supervisor.start_background()  # reconcile() runs first inside run_forever
         self._threads.append(supervisor._thread)
+        _crash("stage: supervisor_started")
 
         def _scheduler_loop():
             from .core.database import SessionLocal
@@ -74,21 +90,28 @@ class StreamVaultServiceCore:
                 self._stop_event.wait(15)
         t = threading.Thread(target=_scheduler_loop, daemon=True, name="sv-scheduler")
         t.start(); self._threads.append(t)
+        _crash("stage: scheduler_started")
 
-        import uvicorn
-        from .main import app
-        config = uvicorn.Config(app, host=self.api_host, port=self.api_port, log_level="warning")
-        self._server = uvicorn.Server(config)
-        t2 = threading.Thread(target=self._server.run, daemon=True, name="sv-api")
-        t2.start(); self._threads.append(t2)
-        for _ in range(100):
-            if getattr(self._server, "started", False): break
-            if self._stop_event.is_set(): break
-            time.sleep(0.1)
-        self.started_at = time.time()
-        st = self._write_status("RUNNING", profile=info.get("profile"), host=self.api_host, port=self.api_port)
-        log.info("StreamVault service RUNNING api=%s:%s profile=%s", self.api_host, self.api_port, info.get("profile"))
-        return st
+        try:
+            import uvicorn
+            from .main import app
+            config = uvicorn.Config(app, host=self.api_host, port=self.api_port, log_level="warning")
+            self._server = uvicorn.Server(config)
+            t2 = threading.Thread(target=self._server.run, daemon=True, name="sv-api")
+            t2.start(); self._threads.append(t2)
+            for _ in range(100):
+                if getattr(self._server, "started", False): break
+                if self._stop_event.is_set(): break
+                time.sleep(0.1)
+            _crash("stage: api_wait_done")
+            self.started_at = time.time()
+            st = self._write_status("RUNNING", profile=info.get("profile"), host=self.api_host, port=self.api_port)
+            log.info("StreamVault service RUNNING api=%s:%s profile=%s", self.api_host, self.api_port, info.get("profile"))
+            return st
+        except Exception as e:
+            import traceback
+            _crash("start failed: %r\n%s" % (e, "".join(traceback.format_exception(type(e), e, e.__traceback__))))
+            raise
 
     def wait_for_stop(self):
         self._stop_event.wait()

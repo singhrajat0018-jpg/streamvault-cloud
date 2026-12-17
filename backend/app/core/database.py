@@ -91,8 +91,11 @@ def _alembic_upgrade() -> None:
     cfg.set_main_option("sqlalchemy.url", settings.database_url)
     command.upgrade(cfg, "head")
 
-def run_migrations(backups_dir: str = "") -> dict:
-    """Backup (existing SQLite file only) → Alembic upgrade head → integrity check."""
+def run_migrations(backups_dir: str = "", skip_migrations: bool = False) -> dict:
+    """Backup (existing SQLite file only) → Alembic upgrade head → integrity check.
+    When skip_migrations is True (children started after the entrypoint ran
+    migrations once), only the integrity check runs."""
+    from ..models import __all_models__  # noqa: F401  (registers models)
     url = settings.database_url
     backup_path = ""
     if url.startswith("sqlite"):
@@ -102,13 +105,13 @@ def run_migrations(backups_dir: str = "") -> dict:
                 backup_path = _backup_sqlite_file(path, backups_dir or os.path.join(os.path.dirname(path), "backups"))
             except Exception:
                 backup_path = ""  # backup failure must not block startup; integrity check below still guards
-    _alembic_upgrade()
+    if not skip_migrations:
+        _alembic_upgrade()
     check = integrity_check()
     return {"backup": backup_path, "integrity": check}
 
-def init_db(backups_dir: str = "") -> dict:
-    from ..models import __all_models__  # noqa: F401  (registers models)
-    return run_migrations(backups_dir=backups_dir)
+def init_db(backups_dir: str = "", skip_migrations: bool = False) -> dict:
+    return run_migrations(backups_dir=backups_dir, skip_migrations=skip_migrations)
 
 def write_with_retry(fn, *, attempts: int = 5, base_delay: float = 0.05):
     """Run a write callable, retrying transient SQLite 'database is locked'.
@@ -121,3 +124,8 @@ def write_with_retry(fn, *, attempts: int = 5, base_delay: float = 0.05):
         except OperationalError as e:
             if "locked" not in str(e).lower() or i == attempts - 1: raise
             time.sleep(delay); delay *= 2
+
+def commit_with_retry(db, *, attempts: int = 5, base_delay: float = 0.05):
+    """Commit a session, retrying transient SQLite 'database is locked'.
+    Preferred over bare db.commit() for multi-process SQLite on /data."""
+    write_with_retry(lambda: db.commit(), attempts=attempts, base_delay=base_delay)

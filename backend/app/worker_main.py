@@ -9,7 +9,8 @@ if __name__ == "__main__":
     from .core.local_runtime import init_local_runtime
     from .core.paths import LocalPaths
     _info = init_local_runtime()
-    init_db(backups_dir=LocalPaths().backups_dir if _info.get("local") else "")
+    init_db(backups_dir=LocalPaths().backups_dir if _info.get("local") else "",
+            skip_migrations=os.environ.get("STREAMVAULT_SKIP_MIGRATIONS") == "1")
     _sup = Supervisor()
     def _stop(sig, frame):
         _sup._stop.set()
