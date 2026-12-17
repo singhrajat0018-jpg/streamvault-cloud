@@ -116,6 +116,8 @@ class Supervisor:
                                         tmpdir=self._tmpdir(stream.id), loop=True)
             row = self.acquire_lease(db, stream)
             stream.current_source = "fallback" if rkind == "playlist" and kind == "fallback" else ("live" if rkind == "live" else "playlist")
+            if (stream.yt_status or "") not in ("YOUTUBE_LIVE", "YOUTUBE_TESTING"):
+                stream.yt_status = "RTMPS_CONNECTING"  # ingestion pending; public LIVE needs API evidence (9E)
             self._set_state(db, stream, "CONNECTING")
             record_event(db, stream_id=stream.id, level="system", kind="worker_starting",
                          message=f"worker starting source={stream.current_source} profile={stream.profile}", secrets=[key])
@@ -134,6 +136,8 @@ class Supervisor:
                         if s.state in ("CONNECTING", "STARTING", "RECONNECTING", "FALLBACK") and st.get("frames", 0) > 0 and st.get("bitrate_kbps", 0) > 0:
                             _prev = s.state
                             s.state = "LIVE" if s.current_source != "fallback" else "FALLBACK"
+                            if (s.yt_status or "") not in ("YOUTUBE_LIVE", "YOUTUBE_TESTING"):
+                                s.yt_status = "INGESTING"  # ffmpeg frames verified; YouTube-public status still unverified without API
                             if _prev == "RECONNECTING": s.last_successful_reconnect_at = _now()
                             if not s.started_at: s.started_at = _now()
                         s.updated_at = _now()

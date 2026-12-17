@@ -55,10 +55,12 @@ def stream_dto(db, s: Stream):
             "last_frame_at": str(s.last_frame_at) if s.last_frame_at else None,
             "last_successful_reconnect_at": str(s.last_successful_reconnect_at) if s.last_successful_reconnect_at else None,
             "error_count": s.error_count, "last_error": s.last_error,
+            "yt_status": getattr(s, "yt_status", "") or "", "yt_broadcast_id": getattr(s, "yt_broadcast_id", "") or "",
             "destination": {"kind": dest.kind, "ingest_url": dest.ingest_url, "oauth_account": dest.oauth_account} if dest else None,
             "has_stream_key": bool(dest), "worker": ({"status": wk.status, "pid": wk.process_pid, "frames": wk.frames,
                 "dropped_frames": wk.dropped_frames, "bitrate_kbps": wk.bitrate_kbps, "fps_actual": wk.fps_actual,
-                "resolution": wk.resolution, "restart_count": wk.restart_count, "worker_host": wk.worker_host} if wk else None),
+                "resolution": wk.resolution, "restart_count": wk.restart_count, "worker_host": wk.worker_host,
+                "lease_epoch": getattr(wk, "lease_epoch", 0) or 0} if wk else None),
             "created_at": str(s.created_at)}
 
 def apply_profile_defaults(body: StreamCreate):
@@ -140,15 +142,93 @@ def me(user: User = Depends(get_current_user)):
 # YouTube OAuth (real exchange only when Google client configured; otherwise explicit 501 — no fake connect)
 @router.get("/integrations/youtube/status")
 def yt_status(user: User = Depends(get_current_user)):
-    configured = bool(os.environ.get("GOOGLE_CLIENT_ID") and os.environ.get("GOOGLE_CLIENT_SECRET"))
+    from ..integrations import youtube as yt
+    configured = yt.configured()
     return {"configured": configured, "mode": "oauth" if configured else "manual_rtmps",
-            "note": "Manual RTMPS always works. OAuth broadcast lifecycle needs Google client config." if not configured else "OAuth client configured."}
+            "auth_url": yt.build_auth_url() if configured else None,
+            "note": "Manual RTMPS always works. OAuth broadcast lifecycle needs Google client config." if not configured else "OAuth client configured — use auth_url, then POST the returned code to /integrations/youtube/connect."}
 
 @router.post("/integrations/youtube/connect")
 def yt_connect(body: dict, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if not (os.environ.get("GOOGLE_CLIENT_ID") and os.environ.get("GOOGLE_CLIENT_SECRET")):
+    """Exchange an OAuth code, store the refresh token ENCRYPTED on the target stream's credential row."""
+    from ..integrations import youtube as yt
+    if not yt.configured():
         raise HTTPException(501, "YouTube OAuth not configured on server (GOOGLE_CLIENT_ID/SECRET). Use manual RTMPS stream key.")
-    raise HTTPException(501, "OAuth code exchange requires redirect handling in deployment; manual RTMPS available now.")
+    code, sid = body.get("code", ""), body.get("stream_id", "")
+    if not code or not sid: raise HTTPException(400, "code and stream_id are required")
+    stream = own_stream(db, sid, user)
+    try:
+        tok = yt.exchange_code(code)
+    except Exception as e:
+        raise HTTPException(502, f"token exchange failed: {str(e)[:300]}")
+    refresh = tok.get("refresh_token")
+    if not refresh: raise HTTPException(502, "Google did not return a refresh token (revoke prior consent and retry with prompt=consent)")
+    cred = db.query(StreamCredential).filter(StreamCredential.stream_id == stream.id).first()
+    if not cred:
+        cred = StreamCredential(stream_id=stream.id, stream_key_enc=encrypt_secret(""))
+        db.add(cred)
+    cred.oauth_refresh_enc = encrypt_secret(refresh); db.commit()
+    audit(db, user.id, "youtube.connect", stream.id, "oauth refresh token stored (encrypted)")
+    return {"ok": True, "connected_stream_id": stream.id, "has_refresh_token": True}
+
+def _yt_access(db, stream):
+    from ..integrations import youtube as yt
+    cred = db.query(StreamCredential).filter(StreamCredential.stream_id == stream.id).first()
+    if not cred or not cred.oauth_refresh_enc: raise HTTPException(400, "YouTube OAuth not connected for this stream (POST /integrations/youtube/connect first)")
+    try:
+        tok = yt.refresh_access_token(decrypt_secret(cred.oauth_refresh_enc))
+    except Exception as e:
+        stream.yt_status = "YOUTUBE_ERROR"; db.commit()
+        raise HTTPException(502, f"refresh token exchange failed: {str(e)[:300]}")
+    if tok.get("refresh_token"):
+        cred.oauth_refresh_enc = encrypt_secret(tok["refresh_token"]); db.commit()
+    return tok["access_token"]
+
+@router.post("/streams/{sid}/youtube/broadcast")
+def yt_create_broadcast(sid: str, body: dict, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Create broadcast + RTMP stream via API, bind them, store the stream key ENCRYPTED (never returned)."""
+    from ..integrations import youtube as yt
+    stream = own_stream(db, sid, user)
+    access = _yt_access(db, stream)
+    title = body.get("title") or stream.name
+    privacy = body.get("privacy_status") or "unlisted"
+    try:
+        bc = yt.create_broadcast(access, title, privacy)
+        ls = yt.create_stream(access, title)
+        yt.bind_broadcast(access, bc["id"], ls["id"])
+        ingest_addr, skey = yt.ingestion_from_stream(ls)
+    except Exception as e:
+        raise HTTPException(502, f"YouTube API error during broadcast setup: {str(e)[:400]}")
+    stream.yt_broadcast_id = bc["id"]
+    stream.yt_status = yt.map_broadcast_status(bc)
+    db.commit()
+    if ingest_addr:
+        upsert_destination(db, stream, DestinationIn(kind="youtube", ingest_url=ingest_addr,
+                                                     stream_key=skey if skey else None, oauth_account="youtube-api"))
+    audit(db, user.id, "youtube.broadcast.create", stream.id, bc["id"])
+    record_event(db, stream_id=stream.id, user_id=user.id, level="info", kind="youtube_broadcast_created",
+                 message=f"YouTube broadcast {bc['id']} created+bound via API; yt_status={stream.yt_status} (RTMPS ingest is separate — start the worker to publish)")
+    return {"ok": True, "broadcast_id": bc["id"], "yt_status": stream.yt_status,
+            "note": "Stream key/ingest stored encrypted server-side and not returned. Start the stream to begin RTMPS ingestion."}
+
+@router.get("/streams/{sid}/youtube/status")
+def yt_broadcast_status(sid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from ..integrations import youtube as yt
+    stream = own_stream(db, sid, user)
+    if not stream.yt_broadcast_id:
+        return {"yt_status": stream.yt_status or "NOT_CREATED", "broadcast_id": "",
+                "note": "No API broadcast bound. If ffmpeg is publishing, ingestion may be active but public LIVE is API-unverified."}
+    access = _yt_access(db, stream)
+    try:
+        data = yt.get_broadcast(access, stream.yt_broadcast_id)
+    except Exception as e:
+        raise HTTPException(502, f"YouTube API error: {str(e)[:300]}")
+    items = data.get("items") or []
+    bc = items[0] if items else {}
+    stream.yt_status = yt.map_broadcast_status(bc); db.commit()
+    return {"yt_status": stream.yt_status, "broadcast_id": stream.yt_broadcast_id,
+            "lifecycleStatus": ((bc.get("status") or {}).get("lifeCycleStatus") or ""),
+            "privacyStatus": ((bc.get("status") or {}).get("privacyStatus") or "")}
 
 # ---------------- streams ----------------
 @router.post("/streams", status_code=201)
@@ -604,6 +684,124 @@ def analytics(user: User = Depends(get_current_user), db: Session = Depends(get_
             "total_errors": len([e for e in events if e.level == "error"]),
             "storage_used_bytes": sum(m.size_bytes or 0 for m in db.query(MediaFile).filter(MediaFile.owner_id == user.id).all()),
             "media_count": db.query(MediaFile).filter(MediaFile.owner_id == user.id).count()}
+
+# ---------------- Phase 9: cloud provisioning, cost, alerts, backups, metrics ----------------
+@router.get("/cloud/catalog")
+def cloud_catalog(user: User = Depends(get_current_user)):
+    from ..services.cost import catalog
+    from ..core.cloud import get_provider
+    return {"provider": get_provider().name, "configured": get_provider().configured(), **catalog()}
+
+@router.post("/cloud/quote")
+def cloud_quote(body: dict, user: User = Depends(get_current_user)):
+    from ..services.provisioning import quote
+    allowed = {k: body[k] for k in ("instance_type", "streams", "video_bitrate_kbps", "audio_bitrate_kbps", "storage_gb", "hours_per_day", "backup") if k in body}
+    try: return quote(**allowed)
+    except (ValueError, TypeError) as e: raise HTTPException(400, str(e))
+
+@router.post("/cloud/provision")
+def cloud_provision(body: dict, user: User = Depends(get_current_user)):
+    from ..core.cloud import HetznerProvider
+    from ..services.provisioning import provision, ProvisioningError
+    if os.environ.get("STREAMVAULT_CLOUD_PROVIDER", "").lower() != "hetzner":
+        raise HTTPException(501, "cloud provisioning disabled: set STREAMVAULT_CLOUD_PROVIDER=hetzner and HCLOUD_TOKEN on the server")
+    if user.role != "admin": raise HTTPException(403, "provisioning requires an admin account")
+    provider = HetznerProvider()
+    try:
+        result = provision(provider, name=body.get("name") or "streamvault-worker",
+                           server_type=body.get("server_type") or "cpx31", image=body.get("image") or "ubuntu-24.04",
+                           confirm=bool(body.get("confirm")), confirm_monthly_usd=body.get("confirm_monthly_usd"),
+                           quote_kwargs={k: body[k] for k in ("instance_type", "streams", "video_bitrate_kbps", "audio_bitrate_kbps", "storage_gb", "hours_per_day") if k in body} or {"instance_type": body.get("server_type") or "cpx31"},
+                           ssh_key_ids=None, labels={"streamvault": "worker"})
+    except ProvisioningError as e:
+        raise HTTPException(400, str(e))
+    return result
+
+@router.get("/cloud/servers")
+def cloud_servers(user: User = Depends(get_current_user)):
+    from ..core.cloud import HetznerProvider
+    if not HetznerProvider().configured(): raise HTTPException(501, "HCLOUD_TOKEN not configured on server")
+    try: return {"servers": HetznerProvider().list_servers()}
+    except Exception as e: raise HTTPException(502, f"provider error: {str(e)[:300]}")
+
+@router.get("/cloud/servers/{server_id}")
+def cloud_server_get(server_id: str, user: User = Depends(get_current_user)):
+    from ..core.cloud import HetznerProvider
+    if not HetznerProvider().configured(): raise HTTPException(501, "HCLOUD_TOKEN not configured on server")
+    try: return HetznerProvider().get_server(server_id)
+    except Exception as e: raise HTTPException(502, f"provider error: {str(e)[:300]}")
+
+@router.post("/cloud/servers/{server_id}/restart")
+def cloud_server_restart(server_id: str, user: User = Depends(get_current_user)):
+    if user.role != "admin": raise HTTPException(403, "admin required")
+    from ..core.cloud import HetznerProvider
+    if not HetznerProvider().configured(): raise HTTPException(501, "HCLOUD_TOKEN not configured on server")
+    try: return HetznerProvider().reboot_server(server_id)
+    except Exception as e: raise HTTPException(502, f"provider error: {str(e)[:300]}")
+
+@router.delete("/cloud/servers/{server_id}")
+def cloud_server_delete(server_id: str, user: User = Depends(get_current_user)):
+    if user.role != "admin": raise HTTPException(403, "admin required")
+    from ..core.cloud import HetznerProvider
+    if not HetznerProvider().configured(): raise HTTPException(501, "HCLOUD_TOKEN not configured on server")
+    try: HetznerProvider().delete_server(server_id); return {"ok": True, "deleted": server_id}
+    except Exception as e: raise HTTPException(502, f"provider error: {str(e)[:300]}")
+
+@router.get("/monitoring/cost-estimate")
+def cost_estimate(instance_type: str = "cpx31", streams: int = 1, video_bitrate_kbps: int = 6000,
+                  audio_bitrate_kbps: int = 192, storage_gb: float = 50, hours_per_day: float = 24,
+                  user: User = Depends(get_current_user)):
+    from ..services.cost import estimate
+    try: return estimate(instance_type=instance_type, streams=streams, video_bitrate_kbps=video_bitrate_kbps,
+                        audio_bitrate_kbps=audio_bitrate_kbps, storage_gb=storage_gb, hours_per_day=hours_per_day)
+    except ValueError as e: raise HTTPException(400, str(e))
+
+@router.get("/monitoring/alerts")
+def alerts_list(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from ..services.alerts import evaluate_alerts
+    items = evaluate_alerts(db)
+    return {"alerts": items, "count": len(items)}
+
+@router.post("/monitoring/alerts/notify")
+def alerts_notify(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    from ..services.alerts import evaluate_alerts, notify_webhook
+    return notify_webhook(evaluate_alerts(db))
+
+@router.post("/admin/backups", status_code=201)
+def create_backup_endpoint(user: User = Depends(get_current_user)):
+    if user.role != "admin": raise HTTPException(403, "admin required")
+    from ..services.backup import create_backup
+    try: return create_backup()
+    except Exception as e: raise HTTPException(500, f"backup failed: {str(e)[:400]}")
+
+@router.get("/admin/backups")
+def list_backups_endpoint(user: User = Depends(get_current_user)):
+    if user.role != "admin": raise HTTPException(403, "admin required")
+    from ..services.backup import list_backups
+    return {"items": list_backups()}
+
+@router.get("/metrics")
+def prometheus_metrics(db: Session = Depends(get_db)):
+    """Prometheus text exposition for internal scrape over the compose network only."""
+    from fastapi.responses import PlainTextResponse
+    live = db.query(Stream).filter(Stream.state.in_(["LIVE", "FALLBACK"])).count()
+    total = db.query(Stream).count()
+    wk = db.query(StreamingWorker).filter(StreamingWorker.status == "LIVE").first()
+    lines = [
+        "# HELP streamvault_streams_live Live streams (worker-confirmed)",
+        "# TYPE streamvault_streams_live gauge",
+        f"streamvault_streams_live {live}",
+        "# HELP streamvault_streams_total Configured streams",
+        "# TYPE streamvault_streams_total gauge",
+        f"streamvault_streams_total {total}",
+        "# HELP streamvault_output_bitrate_kbps Current output bitrate",
+        "# TYPE streamvault_output_bitrate_kbps gauge",
+        f"streamvault_output_bitrate_kbps {wk.bitrate_kbps if wk else 0}",
+        "# HELP streamvault_worker_restarts_total Worker restarts",
+        "# TYPE streamvault_worker_restarts_total counter",
+        f"streamvault_worker_restarts_total {sum(w.restart_count or 0 for w in db.query(StreamingWorker).all())}",
+    ]
+    return PlainTextResponse("\n".join(lines) + "\n")
 
 # ---------------- websockets ----------------
 async def _ws_runner(ws: WebSocket, channel: str, user_id: str):

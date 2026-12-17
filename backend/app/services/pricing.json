@@ -1,0 +1,14 @@
+{
+  "_note": "Configurable list-price defaults for estimation ONLY. Verify current prices at the provider before provisioning; never treat these as guaranteed.",
+  "currency": "USD",
+  "instances": {
+    "cpx21":  {"vcpu": 3, "ram_gb": 4, "disk_gb": 80, "monthly_usd": 9.99, "included_egress_tb": 2},
+    "cpx31":  {"vcpu": 4, "ram_gb": 8, "disk_gb": 160, "monthly_usd": 17.99, "included_egress_tb": 20},
+    "cpx41":  {"vcpu": 8, "ram_gb": 16, "disk_gb": 320, "monthly_usd": 34.99, "included_egress_tb": 20},
+    "cpx51":  {"vcpu": 16, "ram_gb": 32, "disk_gb": 640, "monthly_usd": 67.99, "included_egress_tb": 20}
+  },
+  "egress_overage_usd_per_tb": 1.00,
+  "object_storage_usd_per_tb_month": 5.00,
+  "backup_usd_per_tb_month": 2.50,
+  "monitoring_usd_month": 0.00
+}
