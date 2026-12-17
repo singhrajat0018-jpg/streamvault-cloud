@@ -1,0 +1,11 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body { @apply bg-slate-50 text-slate-800 antialiased; font-family: Inter, ui-sans-system, system-ui, "Segoe UI", Roboto, sans-serif; }
+.dark body { @apply bg-slate-950 text-slate-100; }
+@keyframes pulse-live { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
+.live-dot { animation: pulse-live 1.6s ease-in-out infinite; }
+@keyframes fadeUp { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.fade-up { animation: fadeUp .35s ease both; }
+input, select, textarea { @apply outline-none; }

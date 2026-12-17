@@ -1,0 +1,610 @@
+import io, os, time, uuid, hashlib, asyncio, threading, tempfile
+from collections import defaultdict
+from datetime import datetime, timezone, timedelta
+
+from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, File, WebSocket, WebSocketDisconnect
+from sqlalchemy.orm import Session
+
+from ..core.database import get_db
+from ..core.config import settings, PROFILES, RES_RANK
+from ..core.security import hash_password, verify_password, create_access_token, decode_token, encrypt_secret, decrypt_secret, scrub
+from ..core.broker import broker
+from ..core.cloud import get_provider
+from ..models import (User, Stream, StreamDestination, StreamCredential, MediaFile, Playlist, PlaylistItem,
+                      StreamingWorker, StreamEvent, StreamSchedule, LiveInput, FallbackConfiguration,
+                      UsageRecord, AuditLog)
+from ..schemas import (RegisterIn, LoginIn, StreamCreate, StreamPatch, DestinationIn, MediaInitiate,
+                       PlaylistCreate, PlaylistPatch, PlaylistItemsIn, ScheduleIn, InputCreate, HeartbeatIn)
+from ..services.storage import storage
+from ..services.probe import probe_media, ffmpeg_available, ffmpeg_version
+from ..services.events import record_event, audit
+from ..services.supervisor import supervisor
+from ..services.scheduler import compute_next
+from ..streaming.state_machine import assert_transition, InvalidTransition
+from .deps import get_current_user, sha256_hex
+
+router = APIRouter()
+_rate = defaultdict(list)
+def _now(): return datetime.now(timezone.utc)
+def _aware(dt): return dt.replace(tzinfo=timezone.utc) if dt and dt.tzinfo is None else dt
+
+def rate_ok(key, limit=10, window=60):
+    now = time.time(); q = [t for t in _rate[key] if now - t < window]; _rate[key] = q
+    if len(q) >= limit: return False
+    q.append(now); return True
+
+# ---------------- helpers ----------------
+def own_stream(db, sid, user):
+    s = db.get(Stream, sid)
+    if not s or (user.role != "admin" and s.owner_id != user.id): raise HTTPException(404, "stream not found")
+    return s
+
+def stream_dto(db, s: Stream):
+    dest = db.query(StreamDestination).filter(StreamDestination.stream_id == s.id).first()
+    wk = (db.query(StreamingWorker).filter(StreamingWorker.stream_id == s.id)
+          .order_by(StreamingWorker.started_at.desc()).first())
+    uptime = int((_now() - _aware(s.started_at)).total_seconds()) if s.started_at and s.state in ("LIVE", "FALLBACK") else 0
+    return {"id": s.id, "name": s.name, "description": s.description, "category": s.category, "timezone": s.timezone,
+            "profile": s.profile, "video_bitrate_kbps": s.video_bitrate_kbps, "audio_bitrate_kbps": s.audio_bitrate_kbps,
+            "fps": s.fps, "encoder": s.encoder, "source_mode": s.source_mode, "playlist_id": s.playlist_id,
+            "media_id": s.media_id, "live_input_id": s.live_input_id, "fallback_playlist_id": s.fallback_playlist_id,
+            "input_timeout_seconds": s.input_timeout_seconds, "auto_recover": s.auto_recover,
+            "state": s.state, "desired_state": s.desired_state, "current_source": s.current_source,
+            "current_media_id": s.current_media_id, "started_at": str(s.started_at) if s.started_at else None,
+            "uptime_seconds": uptime, "last_heartbeat_at": str(s.last_heartbeat_at) if s.last_heartbeat_at else None,
+            "last_frame_at": str(s.last_frame_at) if s.last_frame_at else None,
+            "last_successful_reconnect_at": str(s.last_successful_reconnect_at) if s.last_successful_reconnect_at else None,
+            "error_count": s.error_count, "last_error": s.last_error,
+            "destination": {"kind": dest.kind, "ingest_url": dest.ingest_url, "oauth_account": dest.oauth_account} if dest else None,
+            "has_stream_key": bool(dest), "worker": ({"status": wk.status, "pid": wk.process_pid, "frames": wk.frames,
+                "dropped_frames": wk.dropped_frames, "bitrate_kbps": wk.bitrate_kbps, "fps_actual": wk.fps_actual,
+                "resolution": wk.resolution, "restart_count": wk.restart_count, "worker_host": wk.worker_host} if wk else None),
+            "created_at": str(s.created_at)}
+
+def apply_profile_defaults(body: StreamCreate):
+    prof = PROFILES.get(body.profile or "1080p")
+    if prof:
+        if body.video_bitrate_kbps is None: body.video_bitrate_kbps = prof["video_kbps"]
+        if body.audio_bitrate_kbps is None: body.audio_bitrate_kbps = prof["audio_kbps"]
+        if not body.fps: body.fps = prof["fps"]
+
+def validate_limits(body, is_patch=False):
+    res = getattr(body, "profile", None)
+    if res and res in RES_RANK and settings.max_resolution in RES_RANK:
+        if RES_RANK[res] > RES_RANK[settings.max_resolution]:
+            raise HTTPException(400, f"profile {res} exceeds plan maximum {settings.max_resolution}")
+    vb = getattr(body, "video_bitrate_kbps", None)
+    if vb and vb > settings.max_bitrate_kbps:
+        raise HTTPException(400, f"video bitrate {vb} exceeds plan maximum {settings.max_bitrate_kbps} kbps")
+
+def validate_playable(db, user, body):
+    mode = getattr(body, "source_mode", None)
+    if mode == "playlist" and getattr(body, "playlist_id", None):
+        items = db.query(PlaylistItem).filter(PlaylistItem.playlist_id == body.playlist_id).all()
+        if not items: raise HTTPException(400, "playlist is empty")
+        for it in items:
+            m = db.get(MediaFile, it.media_id)
+            if not m or m.status != "ready": raise HTTPException(400, f"playlist media {it.media_id} is not ready/valid")
+    if mode == "single_video" and getattr(body, "media_id", None):
+        m = db.get(MediaFile, body.media_id)
+        if not m or m.status != "ready": raise HTTPException(400, "selected media is not ready/valid")
+
+def upsert_destination(db, stream, dest_in: DestinationIn):
+    dest = db.query(StreamDestination).filter(StreamDestination.stream_id == stream.id).first()
+    if not dest:
+        dest = StreamDestination(stream_id=stream.id, kind=dest_in.kind, ingest_url=dest_in.ingest_url, oauth_account=dest_in.oauth_account)
+        db.add(dest)
+    else:
+        dest.kind, dest.ingest_url, dest.oauth_account = dest_in.kind, dest_in.ingest_url, dest_in.oauth_account
+    if dest_in.stream_key:
+        cred = db.query(StreamCredential).filter(StreamCredential.stream_id == stream.id).first()
+        enc = encrypt_secret(dest_in.stream_key)
+        if cred: cred.stream_key_enc = enc
+        else: db.add(StreamCredential(stream_id=stream.id, stream_key_enc=enc))
+    db.commit()
+
+# ---------------- health ----------------
+@router.get("/health")
+def health(): return {"status": "ok", "service": "streamvault-api", "env": settings.env}
+
+@router.get("/health/ffmpeg")
+def health_ffmpeg(): return {"available": ffmpeg_available(), "version": ffmpeg_version(), "fake": settings.fake_ffmpeg}
+
+# ---------------- auth ----------------
+@router.post("/auth/register", status_code=201)
+def register(body: RegisterIn, req: Request, db: Session = Depends(get_db)):
+    if not rate_ok(f"reg:{req.client.host if req.client else 'x'}", 10): raise HTTPException(429, "too many attempts")
+    if db.query(User).filter(User.email == body.email).first(): raise HTTPException(409, "email already registered")
+    u = User(email=body.email, password_hash=hash_password(body.password), display_name=body.display_name)
+    db.add(u); db.commit(); db.refresh(u)
+    audit(db, u.id, "auth.register", u.id, body.email)
+    return {"id": u.id, "email": u.email, "display_name": u.display_name, "access_token": create_access_token(u.id, u.role), "token_type": "bearer"}
+
+@router.post("/auth/login")
+def login(body: LoginIn, req: Request, db: Session = Depends(get_db)):
+    if not rate_ok(f"login:{req.client.host if req.client else 'x'}", 15): raise HTTPException(429, "too many attempts")
+    u = db.query(User).filter(User.email == body.email.lower().strip()).first()
+    if not u or not verify_password(body.password, u.password_hash): raise HTTPException(401, "invalid credentials")
+    audit(db, u.id, "auth.login", u.id, body.email)
+    return {"id": u.id, "email": u.email, "display_name": u.display_name, "role": u.role,
+            "access_token": create_access_token(u.id, u.role), "token_type": "bearer"}
+
+@router.post("/auth/logout")
+def logout(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    audit(db, user.id, "auth.logout", user.id, user.email); return {"ok": True}
+
+@router.get("/auth/me")
+def me(user: User = Depends(get_current_user)):
+    return {"id": user.id, "email": user.email, "display_name": user.display_name, "role": user.role, "created_at": str(user.created_at)}
+
+# YouTube OAuth (real exchange only when Google client configured; otherwise explicit 501 — no fake connect)
+@router.get("/integrations/youtube/status")
+def yt_status(user: User = Depends(get_current_user)):
+    configured = bool(os.environ.get("GOOGLE_CLIENT_ID") and os.environ.get("GOOGLE_CLIENT_SECRET"))
+    return {"configured": configured, "mode": "oauth" if configured else "manual_rtmps",
+            "note": "Manual RTMPS always works. OAuth broadcast lifecycle needs Google client config." if not configured else "OAuth client configured."}
+
+@router.post("/integrations/youtube/connect")
+def yt_connect(body: dict, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if not (os.environ.get("GOOGLE_CLIENT_ID") and os.environ.get("GOOGLE_CLIENT_SECRET")):
+        raise HTTPException(501, "YouTube OAuth not configured on server (GOOGLE_CLIENT_ID/SECRET). Use manual RTMPS stream key.")
+    raise HTTPException(501, "OAuth code exchange requires redirect handling in deployment; manual RTMPS available now.")
+
+# ---------------- streams ----------------
+@router.post("/streams", status_code=201)
+def create_stream(body: StreamCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    apply_profile_defaults(body); validate_limits(body)
+    if body.playlist_id:
+        p = db.get(Playlist, body.playlist_id)
+        if not p or p.owner_id != user.id: raise HTTPException(400, "playlist not found")
+    validate_playable(db, user, body)
+    s = Stream(owner_id=user.id, name=body.name, description=body.description, category=body.category, timezone=body.timezone,
+               profile=body.profile, custom_width=body.custom_width, custom_height=body.custom_height,
+               video_bitrate_kbps=body.video_bitrate_kbps, audio_bitrate_kbps=body.audio_bitrate_kbps, fps=body.fps,
+               encoder=body.encoder, source_mode=body.source_mode, playlist_id=body.playlist_id, media_id=body.media_id,
+               live_input_id=body.live_input_id, fallback_playlist_id=body.fallback_playlist_id,
+               input_timeout_seconds=body.input_timeout_seconds, auto_recover=body.auto_recover, state="CREATED")
+    db.add(s); db.commit(); db.refresh(s)
+    if body.destination: upsert_destination(db, s, body.destination)
+    if body.fallback_playlist_id:
+        fb = db.query(FallbackConfiguration).filter(FallbackConfiguration.stream_id == s.id).first()
+        if not fb: db.add(FallbackConfiguration(stream_id=s.id, fallback_playlist_id=body.fallback_playlist_id, timeout_seconds=body.input_timeout_seconds)); db.commit()
+    audit(db, user.id, "stream.create", s.id, s.name)
+    record_event(db, stream_id=s.id, user_id=user.id, level="info", kind="stream_created", message=f"stream '{s.name}' created")
+    return stream_dto(db, s)
+
+@router.get("/streams")
+def list_streams(q: str = "", state: str = "", limit: int = 100, offset: int = 0, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    query = db.query(Stream).filter(Stream.owner_id == user.id) if user.role != "admin" else db.query(Stream)
+    if q: query = query.filter(Stream.name.ilike(f"%{q}%"))
+    if state: query = query.filter(Stream.state == state)
+    rows = query.order_by(Stream.created_at.desc()).offset(offset).limit(limit).all()
+    return {"total": query.count(), "items": [stream_dto(db, s) for s in rows]}
+
+@router.get("/streams/{sid}")
+def get_stream(sid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return stream_dto(db, own_stream(db, sid, user))
+
+@router.patch("/streams/{sid}")
+def patch_stream(sid: str, body: StreamPatch, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    s = own_stream(db, sid, user); validate_limits(body); validate_playable(db, user, body)
+    for f in ["name","description","category","timezone","profile","video_bitrate_kbps","audio_bitrate_kbps","fps","encoder",
+              "source_mode","playlist_id","media_id","live_input_id","fallback_playlist_id","input_timeout_seconds","auto_recover"]:
+        v = getattr(body, f)
+        if v is not None: setattr(s, f, v)
+    db.commit()
+    if body.destination: upsert_destination(db, s, body.destination)
+    audit(db, user.id, "stream.update", s.id, s.name)
+    # hot-swap: if live, restart worker to pick up new source/config without dropping desired state
+    if s.desired_state == "RUNNING":
+        try: supervisor.restart_stream(db, s)
+        except Exception as e: record_event(db, stream_id=s.id, level="warning", kind="hot_swap_failed", message=str(e)[:400])
+    return stream_dto(db, s)
+
+@router.delete("/streams/{sid}")
+def delete_stream(sid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    s = own_stream(db, sid, user)
+    if s.desired_state == "RUNNING":
+        s.desired_state = "STOPPED"; db.commit(); supervisor.stop_stream(db, s)
+    audit(db, user.id, "stream.delete", s.id, s.name); db.delete(s); db.commit(); return {"ok": True}
+
+@router.post("/streams/{sid}/start")
+def start_stream(sid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    s = own_stream(db, sid, user)
+    running = db.query(Stream).filter(Stream.owner_id == s.owner_id, Stream.desired_state == "RUNNING", Stream.id != s.id).count()
+    if running >= settings.max_concurrent_streams:
+        raise HTTPException(403, f"plan limit: max {settings.max_concurrent_streams} concurrent streams")
+    if s.desired_state == "RUNNING" and s.id in supervisor.workers and supervisor.workers[s.id].alive:
+        return {"ok": True, "idempotent": True, "state": s.state}  # idempotent start
+    try: assert_transition(s.state, "VALIDATING")
+    except InvalidTransition: pass  # restart from FAILED/STOPPED allowed by machine; supervisor authoritative
+    s.state = "VALIDATING"; db.commit()
+    validate_playable(db, user, s)
+    s.desired_state = "RUNNING"; s.state = "QUEUED"; db.commit()
+    try:
+        res = supervisor.start_stream(db, s)
+    except ValueError as e:
+        s.desired_state = "STOPPED"; s.state = "FAILED"; s.last_error = str(e); db.commit()
+        raise HTTPException(400, str(e))
+    audit(db, user.id, "stream.start", s.id, s.name)
+    db.refresh(s)
+    return {"ok": True, "state": s.state, **res}
+
+@router.post("/streams/{sid}/stop")
+def stop_stream(sid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    s = own_stream(db, sid, user)
+    s.desired_state = "STOPPED"; db.commit()
+    supervisor.stop_stream(db, s)  # idempotent
+    audit(db, user.id, "stream.stop", s.id, s.name); db.refresh(s)
+    return {"ok": True, "state": s.state}
+
+@router.post("/streams/{sid}/restart")
+def restart_stream(sid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    s = own_stream(db, sid, user)
+    if s.desired_state != "RUNNING": raise HTTPException(400, "stream is not running")
+    src = s.current_source
+    supervisor.restart_stream(db, s)
+    audit(db, user.id, "stream.restart", s.id, s.name); db.refresh(s)
+    return {"ok": True, "state": s.state}
+
+@router.get("/streams/{sid}/events")
+def stream_events(sid: str, limit: int = 100, level: str = "", user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    own_stream(db, sid, user)
+    q = db.query(StreamEvent).filter(StreamEvent.stream_id == sid)
+    if level: q = q.filter(StreamEvent.level == level)
+    rows = q.order_by(StreamEvent.created_at.desc()).limit(limit).all()
+    return {"items": [{"id": e.id, "level": e.level, "kind": e.kind, "message": e.message, "created_at": str(e.created_at)} for e in rows]}
+
+# ---------------- media ----------------
+ALLOWED_EXT = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+def _finalize_media(db, m: MediaFile):
+    try:
+        path = storage.local_path(m.storage_key) if settings.storage_backend == "local" else storage.materialize(m.storage_key, tempfile.gettempdir())
+        pr = probe_media(path)
+        m.duration_seconds, m.width, m.height = pr.get("duration"), pr.get("width"), pr.get("height")
+        m.video_codec, m.audio_codec = pr.get("video_codec", ""), pr.get("audio_codec", "")
+        m.probe_error = pr.get("probe_error", "")
+        m.status = "ready"
+    except Exception as e:
+        m.status = "invalid"; m.probe_error = str(e)[:500]
+    db.commit()
+
+def media_dto(m):
+    return {"id": m.id, "name": m.name, "original_filename": m.original_filename, "mime_type": m.mime_type,
+            "size_bytes": m.size_bytes, "duration_seconds": m.duration_seconds, "width": m.width, "height": m.height,
+            "video_codec": m.video_codec, "audio_codec": m.audio_codec, "status": m.status, "probe_error": m.probe_error,
+            "storage_key": m.storage_key, "created_at": str(m.created_at)}
+
+@router.post("/media/upload/initiate", status_code=201)
+def media_initiate(body: MediaInitiate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    ext = os.path.splitext(body.filename)[1].lower()
+    if ext not in ALLOWED_EXT: raise HTTPException(400, f"unsupported extension {ext}")
+    if body.size_bytes > settings.max_upload_mb * 1024 * 1024: raise HTTPException(400, "file exceeds plan upload limit")
+    _check_storage(db, user, body.size_bytes)
+    mid = str(uuid.uuid4()); key = f"{user.id}/{mid}{ext}"
+    m = MediaFile(id=mid, owner_id=user.id, name=body.filename, storage_key=key, original_filename=body.filename,
+                  mime_type=body.mime_type, size_bytes=body.size_bytes, status="uploading")
+    db.add(m); db.commit()
+    return {"media_id": mid, "upload_path": f"/media/upload/{mid}/content", "complete_path": f"/media/upload/{mid}/complete"}
+
+def _check_storage(db, user, incoming=0):
+    total = sum(m.size_bytes or 0 for m in db.query(MediaFile).filter(MediaFile.owner_id == user.id, MediaFile.status == "ready").all())
+    if total + incoming > settings.max_storage_gb * 1024 ** 3:
+        raise HTTPException(403, "storage plan limit exceeded")
+
+@router.put("/media/upload/{mid}/content")
+async def media_content(mid: str, req: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    m = db.get(MediaFile, mid)
+    if not m or m.owner_id != user.id: raise HTTPException(404, "media not found")
+    data = await req.body()
+    if len(data) == 0: raise HTTPException(400, "empty upload")
+    if len(data) > settings.max_upload_mb * 1024 * 1024: raise HTTPException(400, "file exceeds plan upload limit")
+    storage.put(m.storage_key, data); m.size_bytes = len(data); db.commit()
+    return {"ok": True, "size_bytes": len(data)}
+
+@router.post("/media/upload/{mid}/complete")
+def media_complete(mid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    m = db.get(MediaFile, mid)
+    if not m or m.owner_id != user.id: raise HTTPException(404, "media not found")
+    if not storage.exists(m.storage_key): raise HTTPException(400, "uploaded content missing")
+    _finalize_media(db, m)
+    return media_dto(m)
+
+@router.post("/media/upload", status_code=201)
+async def media_upload_direct(file: UploadFile = File(...), user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in ALLOWED_EXT: raise HTTPException(400, f"unsupported extension {ext}")
+    data = await file.read()
+    if len(data) > settings.max_upload_mb * 1024 * 1024: raise HTTPException(400, "file exceeds plan upload limit")
+    _check_storage(db, user, len(data))
+    mid = str(uuid.uuid4()); key = f"{user.id}/{mid}{ext}"
+    storage.put(key, data)
+    m = MediaFile(id=mid, owner_id=user.id, name=file.filename, storage_key=key, original_filename=file.filename,
+                  mime_type=file.content_type or "", size_bytes=len(data), status="uploading")
+    db.add(m); db.commit(); _finalize_media(db, m)
+    return media_dto(m)
+
+@router.get("/media")
+def list_media(q: str = "", status: str = "", limit: int = 100, offset: int = 0, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    query = db.query(MediaFile).filter(MediaFile.owner_id == user.id)
+    if q: query = query.filter(MediaFile.name.ilike(f"%{q}%"))
+    if status: query = query.filter(MediaFile.status == status)
+    total = query.count()
+    rows = query.order_by(MediaFile.created_at.desc()).offset(offset).limit(limit).all()
+    used = sum(m.size_bytes or 0 for m in db.query(MediaFile).filter(MediaFile.owner_id == user.id).all())
+    return {"total": total, "storage_used_bytes": used, "storage_limit_bytes": settings.max_storage_gb * 1024 ** 3,
+            "items": [media_dto(m) for m in rows]}
+
+@router.get("/media/{mid}")
+def get_media(mid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    m = db.get(MediaFile, mid)
+    if not m or m.owner_id != user.id: raise HTTPException(404, "media not found")
+    return media_dto(m)
+
+@router.delete("/media/{mid}")
+def delete_media(mid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    m = db.get(MediaFile, mid)
+    if not m or m.owner_id != user.id: raise HTTPException(404, "media not found")
+    # block deletion while referenced by a running stream's playlist
+    running_ids = {s.playlist_id for s in db.query(Stream).filter(Stream.desired_state == "RUNNING").all()}
+    refs = db.query(PlaylistItem).filter(PlaylistItem.media_id == mid).all()
+    if any(r.playlist_id in running_ids for r in refs):
+        raise HTTPException(409, "media is in a playlist used by a running stream")
+    storage.delete(m.storage_key); db.delete(m); db.commit(); return {"ok": True}
+
+@router.post("/media/{mid}/replace")
+async def replace_media(mid: str, file: UploadFile = File(...), user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    m = db.get(MediaFile, mid)
+    if not m or m.owner_id != user.id: raise HTTPException(404, "media not found")
+    data = await file.read(); storage.put(m.storage_key, data); m.size_bytes = len(data); m.status = "uploading"; db.commit()
+    _finalize_media(db, m)
+    record_event(db, stream_id="", user_id=user.id, level="info", kind="media_replaced", message=f"media {m.name} replaced")
+    return media_dto(m)
+
+# ---------------- playlists ----------------
+def playlist_dto(db, p):
+    items = []
+    for it in p.items:
+        m = db.get(MediaFile, it.media_id)
+        items.append({"id": it.id, "media_id": it.media_id, "position": it.position, "repeat_count": it.repeat_count,
+                      "name": m.name if m else "", "duration_seconds": m.duration_seconds if m else None, "status": m.status if m else "missing"})
+    total_dur = sum((i["duration_seconds"] or 0) * i["repeat_count"] for i in items)
+    return {"id": p.id, "name": p.name, "loop": p.loop, "shuffle": p.shuffle, "repeat_item_id": p.repeat_item_id,
+            "total_duration_seconds": total_dur, "items": items, "created_at": str(p.created_at)}
+
+@router.post("/playlists", status_code=201)
+def create_playlist(body: PlaylistCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    p = Playlist(owner_id=user.id, name=body.name, loop=body.loop, shuffle=body.shuffle)
+    db.add(p); db.commit(); db.refresh(p); return playlist_dto(db, p)
+
+@router.get("/playlists")
+def list_playlists(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rows = db.query(Playlist).filter(Playlist.owner_id == user.id).order_by(Playlist.created_at.desc()).all()
+    return {"items": [playlist_dto(db, p) for p in rows]}
+
+@router.patch("/playlists/{pid}")
+def patch_playlist(pid: str, body: PlaylistPatch, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    p = db.get(Playlist, pid)
+    if not p or p.owner_id != user.id: raise HTTPException(404, "playlist not found")
+    for f in ["name", "loop", "shuffle", "repeat_item_id"]:
+        v = getattr(body, f)
+        if v is not None: setattr(p, f, v)
+    db.commit(); return playlist_dto(db, p)
+
+@router.delete("/playlists/{pid}")
+def delete_playlist(pid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    p = db.get(Playlist, pid)
+    if not p or p.owner_id != user.id: raise HTTPException(404, "playlist not found")
+    db.delete(p); db.commit(); return {"ok": True}
+
+@router.put("/playlists/{pid}/items")
+def set_playlist_items(pid: str, body: PlaylistItemsIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    p = db.get(Playlist, pid)
+    if not p or p.owner_id != user.id: raise HTTPException(404, "playlist not found")
+    # validate all before mutating
+    for it in body.items:
+        m = db.get(MediaFile, it.get("media_id", ""))
+        if not m or m.owner_id != user.id: raise HTTPException(400, f"media {it.get('media_id')} not found")
+        if m.status != "ready": raise HTTPException(400, f"media {m.name} is not ready")
+    db.query(PlaylistItem).filter(PlaylistItem.playlist_id == pid).delete()
+    for idx, it in enumerate(body.items):
+        db.add(PlaylistItem(playlist_id=pid, media_id=it["media_id"], position=idx, repeat_count=max(1, int(it.get("repeat_count") or 1))))
+    db.commit(); db.refresh(p)
+    # hot-reload running streams using this playlist
+    for s in db.query(Stream).filter(Stream.playlist_id == pid, Stream.desired_state == "RUNNING").all():
+        supervisor.restart_stream(db, s)
+    return playlist_dto(db, p)
+
+# ---------------- schedules ----------------
+def schedule_dto(s):
+    return {"id": s.id, "stream_id": s.stream_id, "name": s.name, "action": s.action, "playlist_id": s.playlist_id,
+            "recurrence": s.recurrence, "run_at": str(s.run_at) if s.run_at else None, "time_of_day": s.time_of_day,
+            "weekday": s.weekday, "timezone": s.timezone, "enabled": s.enabled,
+            "last_run_at": str(s.last_run_at) if s.last_run_at else None, "next_run_at": str(s.next_run_at) if s.next_run_at else None}
+
+@router.post("/schedules", status_code=201)
+def create_schedule(body: ScheduleIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    own_stream(db, body.stream_id, user)
+    run_at = None
+    if body.run_at:
+        try: run_at = datetime.fromisoformat(body.run_at.replace("Z", "+00:00"))
+        except Exception: raise HTTPException(400, "invalid run_at ISO8601")
+    s = StreamSchedule(owner_id=user.id, stream_id=body.stream_id, name=body.name, action=body.action, playlist_id=body.playlist_id,
+                       recurrence=body.recurrence, run_at=run_at, time_of_day=body.time_of_day, weekday=body.weekday,
+                       timezone=body.timezone, enabled=body.enabled)
+    s.next_run_at = compute_next(s)
+    db.add(s); db.commit(); db.refresh(s); return schedule_dto(s)
+
+@router.get("/schedules")
+def list_schedules(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return {"items": [schedule_dto(s) for s in db.query(StreamSchedule).filter(StreamSchedule.owner_id == user.id).all()]}
+
+@router.patch("/schedules/{sid}")
+def patch_schedule(sid: str, body: dict, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    s = db.get(StreamSchedule, sid)
+    if not s or s.owner_id != user.id: raise HTTPException(404, "schedule not found")
+    for f in ["name","action","playlist_id","recurrence","time_of_day","weekday","timezone","enabled"]:
+        if f in body and body[f] is not None: setattr(s, f, body[f])
+    if "run_at" in body and body["run_at"]:
+        s.run_at = datetime.fromisoformat(body["run_at"].replace("Z", "+00:00"))
+    s.next_run_at = compute_next(s); db.commit(); return schedule_dto(s)
+
+@router.delete("/schedules/{sid}")
+def delete_schedule(sid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    s = db.get(StreamSchedule, sid)
+    if not s or s.owner_id != user.id: raise HTTPException(404, "schedule not found")
+    db.delete(s); db.commit(); return {"ok": True}
+
+# ---------------- live inputs ----------------
+def input_status(li, db):
+    age = None
+    connected = False
+    if li.last_heartbeat_at:
+        age = (_now() - _aware(li.last_heartbeat_at)).total_seconds()
+        connected = age <= 30
+    return {"id": li.id, "name": li.name, "kind": li.kind, "ingest_url": li.ingest_url, "status": "connected" if connected else "disconnected",
+            "quality": li.quality, "last_heartbeat_at": str(li.last_heartbeat_at) if li.last_heartbeat_at else None, "heartbeat_age_seconds": age}
+
+@router.post("/inputs", status_code=201)
+def create_input(body: InputCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    token = "svb_" + uuid.uuid4().hex
+    li = LiveInput(owner_id=user.id, name=body.name, kind=body.kind, ingest_url=body.ingest_url, bridge_token_hash=sha256_hex(token))
+    db.add(li); db.commit(); db.refresh(li)
+    d = input_status(li, db); d["bridge_token"] = token  # shown once at creation
+    return d
+
+@router.get("/inputs")
+def list_inputs(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return {"items": [input_status(li, db) for li in db.query(LiveInput).filter(LiveInput.owner_id == user.id).all()]}
+
+@router.get("/inputs/{iid}/status")
+def get_input_status(iid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    li = db.get(LiveInput, iid)
+    if not li or li.owner_id != user.id: raise HTTPException(404, "input not found")
+    return input_status(li, db)
+
+@router.post("/inputs/{iid}/heartbeat")
+def input_heartbeat(iid: str, body: HeartbeatIn, req: Request, db: Session = Depends(get_db)):
+    li = db.get(LiveInput, iid)
+    if not li: raise HTTPException(404, "input not found")
+    # bridge auth: X-Bridge-Token header OR user JWT
+    bt = req.headers.get("X-Bridge-Token", "")
+    authed = bt and hashlib.sha256(bt.encode()).hexdigest() == li.bridge_token_hash
+    if not authed:
+        auth = req.headers.get("Authorization", "")
+        if auth.startswith("Bearer "):
+            try:
+                payload = decode_token(auth[7:]); u = db.get(User, payload.get("sub"))
+                authed = bool(u and u.id == li.owner_id)
+            except Exception: authed = False
+    if not authed: raise HTTPException(401, "bridge token or owner auth required")
+    li.last_heartbeat_at = _now(); li.quality = body.quality; li.status = body.status
+    db.commit()
+    return input_status(li, db)
+
+# ---------------- monitoring ----------------
+@router.get("/monitoring/overview")
+def overview(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    q = db.query(Stream).filter(Stream.owner_id == user.id) if user.role != "admin" else db.query(Stream)
+    streams = q.all()
+    live = [s for s in streams if s.state in ("LIVE", "FALLBACK")]
+    used = sum(m.size_bytes or 0 for m in db.query(MediaFile).filter(MediaFile.owner_id == user.id).all())
+    wk = (db.query(StreamingWorker).filter(StreamingWorker.status == "LIVE").first())
+    errors = db.query(StreamEvent).filter(StreamEvent.level == "error").order_by(StreamEvent.created_at.desc()).limit(10).all()
+    return {"total_streams": len(streams), "live_streams": len(live),
+            "offline_streams": len([s for s in streams if s.state == "STOPPED"]),
+            "failed_streams": len([s for s in streams if s.state == "FAILED"]),
+            "current_bitrate_kbps": wk.bitrate_kbps if wk else 0, "current_resolution": wk.resolution if wk else "",
+            "current_fps": wk.fps_actual if wk else 0,
+            "storage_used_bytes": used, "storage_limit_bytes": settings.max_storage_gb * 1024 ** 3,
+            "last_successful_reconnect_at": str(max((_aware(s.last_successful_reconnect_at) for s in streams if s.last_successful_reconnect_at), default=None)),
+            "recent_errors": [{"stream_id": e.stream_id, "message": e.message, "created_at": str(e.created_at)} for e in errors],
+            "provider": get_provider().name, "ffmpeg": ffmpeg_version(), "fake_ffmpeg": settings.fake_ffmpeg}
+
+@router.get("/monitoring/streams/{sid}")
+def monitoring_stream(sid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    s = own_stream(db, sid, user)
+    d = stream_dto(db, s)
+    d["events"] = [{"level": e.level, "kind": e.kind, "message": e.message, "created_at": str(e.created_at)}
+                   for e in db.query(StreamEvent).filter(StreamEvent.stream_id == sid).order_by(StreamEvent.created_at.desc()).limit(50).all()]
+    return d
+
+@router.get("/monitoring/workers")
+def workers(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rows = db.query(StreamingWorker).order_by(StreamingWorker.started_at.desc()).limit(50).all()
+    import json as _j
+    items = []
+    for w in rows:
+        try: hist = _j.loads(w.error_history or "[]")
+        except Exception: hist = []
+        items.append({"id": w.id, "stream_id": w.stream_id, "worker_host": w.worker_host, "status": w.status, "pid": w.process_pid,
+                      "frames": w.frames, "dropped_frames": w.dropped_frames, "bitrate_kbps": w.bitrate_kbps, "fps_actual": w.fps_actual,
+                      "resolution": w.resolution, "restart_count": w.restart_count,
+                      "last_heartbeat_at": str(w.last_heartbeat_at) if w.last_heartbeat_at else None,
+                      "lease_expires_at": str(w.lease_expires_at) if w.lease_expires_at else None, "errors": hist})
+    return {"provider": get_provider().name, "capacity": get_provider().worker_capacity(),
+            "ffmpeg_available": ffmpeg_available(), "ffmpeg_version": ffmpeg_version(), "fake_ffmpeg": settings.fake_ffmpeg,
+            "items": items}
+
+@router.get("/monitoring/logs")
+def logs(limit: int = 100, level: str = "", stream_id: str = "", user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    q = db.query(StreamEvent)
+    if level: q = q.filter(StreamEvent.level == level)
+    if stream_id: q = q.filter(StreamEvent.stream_id == stream_id)
+    rows = q.order_by(StreamEvent.created_at.desc()).limit(limit).all()
+    return {"items": [{"id": e.id, "stream_id": e.stream_id, "level": e.level, "kind": e.kind, "message": e.message, "created_at": str(e.created_at)} for e in rows]}
+
+@router.get("/monitoring/analytics")
+def analytics(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    streams = (db.query(Stream).filter(Stream.owner_id == user.id) if user.role != "admin" else db.query(Stream)).all()
+    by_state = {}
+    for s in streams: by_state[s.state] = by_state.get(s.state, 0) + 1
+    events = db.query(StreamEvent).order_by(StreamEvent.created_at.desc()).limit(500).all()
+    return {"by_state": by_state, "total_streams": len(streams),
+            "total_errors": len([e for e in events if e.level == "error"]),
+            "storage_used_bytes": sum(m.size_bytes or 0 for m in db.query(MediaFile).filter(MediaFile.owner_id == user.id).all()),
+            "media_count": db.query(MediaFile).filter(MediaFile.owner_id == user.id).count()}
+
+# ---------------- websockets ----------------
+async def _ws_runner(ws: WebSocket, channel: str, user_id: str):
+    await ws.accept()
+    queue = asyncio.Queue()
+    loop = asyncio.get_event_loop()
+    def cb(payload):
+        try: loop.call_soon_threadsafe(queue.put_nowait, payload)
+        except Exception: pass
+    unsub = broker.subscribe(channel, cb)
+    try:
+        await ws.send_json({"type": "connected", "channel": channel})
+        while True:
+            try:
+                payload = await asyncio.wait_for(queue.get(), timeout=20)
+                await ws.send_json(payload)
+            except asyncio.TimeoutError:
+                await ws.send_json({"type": "ping"})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        unsub()
+        try: await ws.close()
+        except Exception: pass
+
+def _ws_user(ws: WebSocket, db):
+    token = ws.query_params.get("token", "")
+    if not token: raise HTTPException(401, "token required")
+    payload = decode_token(token)
+    u = db.get(User, payload.get("sub"))
+    if not u: raise HTTPException(401, "user not found")
+    return u
+
+@router.websocket("/ws/streams/{sid}")
+async def ws_stream(ws: WebSocket, sid: str, db: Session = Depends(get_db)):
+    try: _ws_user(ws, db)
+    except Exception: await ws.close(code=4401); return
+    await _ws_runner(ws, f"stream:{sid}", sid)
+
+@router.websocket("/ws/system")
+async def ws_system(ws: WebSocket, db: Session = Depends(get_db)):
+    try: _ws_user(ws, db)
+    except Exception: await ws.close(code=4401); return
+    await _ws_runner(ws, "system", "system")

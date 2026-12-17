@@ -1,0 +1,59 @@
+import os, threading, time
+from contextlib import asynccontextmanager
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import JSONResponse
+
+from .core.config import settings
+from .core.database import init_db, SessionLocal
+from .api.routes import router
+from .services.supervisor import supervisor
+from .services.scheduler import run_due_schedules
+from .services.events import record_event
+
+class RateLimitMiddleware(BaseHTTPMiddleware):
+    _hits = {}
+    async def dispatch(self, request, call_next):
+        if request.url.path.startswith("/auth/"):
+            ip = request.client.host if request.client else "x"
+            now = time.time()
+            hits = [t for t in self._hits.get(ip, []) if now - t < 60]
+            hits.append(now); self._hits[ip] = hits
+            if len(hits) > 60:
+                return JSONResponse({"detail": "rate limit exceeded"}, status_code=429)
+        return await call_next(request)
+
+_scheduler_started = False
+def _scheduler_loop():
+    global _scheduler_started
+    if _scheduler_started: return
+    _scheduler_started = True
+    def run():
+        while True:
+            db = SessionLocal()
+            try: run_due_schedules(db, supervisor, record_event)
+            except Exception: db.rollback()
+            finally: db.close()
+            time.sleep(15)
+    threading.Thread(target=run, daemon=True).start()
+
+@asynccontextmanager
+async def lifespan(app):
+    init_db()
+    if os.environ.get("STREAMVAULT_EMBEDDED_WORKER", "1") == "1":
+        # Local/dev single-host mode: control plane also hosts workers.
+        # Production: set 0 on the API and run worker_main separately (docker-compose).
+        supervisor.start_background()   # reconcile() runs first inside run_forever
+        _scheduler_loop()
+    yield
+
+app = FastAPI(title="STREAMVAULT CLOUD API", version="1.0.0", lifespan=lifespan)
+app.add_middleware(RateLimitMiddleware)
+app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_credentials=True,
+                   allow_methods=["*"], allow_headers=["*"])
+app.include_router(router)
+
+@app.exception_handler(Exception)
+async def unhandled(request, exc):
+    return JSONResponse(status_code=500, content={"detail": "internal server error", "code": "internal"})
