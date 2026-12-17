@@ -72,11 +72,14 @@ class Settings:
         cloud; anything else is development (existing single-host dev mode)."""
         p = (self.profile or "").strip().lower()
         if p in ("local-pc", "localpc", "pc"): return "local-pc"
+        if p in ("altare-cloud", "altare"): return "altare-cloud"
         if p in ("cloud", "production"): return "cloud"
         if p: return p
         return "cloud" if self.env == "production" else "development"
 
     def is_local_pc(self) -> bool: return self.resolved_profile() == "local-pc"
+
+    def is_altare_cloud(self) -> bool: return self.resolved_profile() == "altare-cloud"
 
     def apply_local_secrets(self, *, app_secret: str = "", encryption_key: str = "") -> None:
         """Install generated local secrets (Phase 2). Called by local-runtime
@@ -112,12 +115,41 @@ def validate_for_production(s: Settings = settings):
             Fernet(s.encryption_key.encode())
         except Exception: problems.append("STREAMVAULT_ENCRYPTION_KEY is not a valid Fernet key")
     if len(s.secret_key) < 32 or s.secret_key.startswith("dev-"): problems.append("STREAMVAULT_SECRET_KEY must be >=32 random chars")
-    if s.database_url.startswith("sqlite"): problems.append("production requires PostgreSQL (STREAMVAULT_DATABASE_URL)")
-    if "*" in s.cors_origins: problems.append("STREAMVAULT_CORS_ORIGINS must not be '*' in production")
+    # altare-cloud exception (approved): SQLite is permitted there ONLY under /data,
+    # enforced by validate_for_altare_cloud(); CORS '*' is permitted (Bearer auth, no cookies).
+    if s.database_url.startswith("sqlite") and not s.is_altare_cloud(): problems.append("production requires PostgreSQL (STREAMVAULT_DATABASE_URL)")
+    if "*" in s.cors_origins and not s.is_altare_cloud(): problems.append("STREAMVAULT_CORS_ORIGINS must not be '*' in production")
     if os.environ.get("STREAMVAULT_EMBEDDED_WORKER", "1") == "1" and s.env == "production":
         problems.append("embedded worker must be disabled on the API in production (STREAMVAULT_EMBEDDED_WORKER=0); worker_main owns publishing")
     if problems:
         raise RuntimeError("StreamVault production configuration invalid:\n- " + "\n- ".join(problems))
+    if s.is_altare_cloud(): validate_for_altare_cloud(s)
+
+def validate_for_altare_cloud(s: Settings = settings):
+    """Fail fast for the altare-cloud profile (single-container Docker on an external
+    host, persistent volume at /data). Secrets are mandatory; SQLite is permitted
+    ONLY on the persistent volume; fake FFmpeg and embedded worker are forbidden
+    (worker_main owns publishing as its own process in the container)."""
+    if not s.is_altare_cloud():
+        return
+    problems = []
+    if s.fake_ffmpeg: problems.append("STREAMVAULT_FAKE_FFMPEG must be 0 in the altare-cloud profile")
+    if not s.encryption_key: problems.append("STREAMVAULT_ENCRYPTION_KEY is required (generate a Fernet key)")
+    else:
+        try:
+            from cryptography.fernet import Fernet
+            Fernet(s.encryption_key.encode())
+        except Exception: problems.append("STREAMVAULT_ENCRYPTION_KEY is not a valid Fernet key")
+    if len(s.secret_key) < 32 or s.secret_key.startswith("dev-"): problems.append("STREAMVAULT_SECRET_KEY must be >=32 random chars")
+    if os.environ.get("STREAMVAULT_EMBEDDED_WORKER", "0") == "1": problems.append("STREAMVAULT_EMBEDDED_WORKER must be 0 in altare-cloud (worker_main owns publishing)")
+    if s.database_url.startswith("sqlite"):
+        path = s.database_url[len("sqlite:///"):] if s.database_url.startswith("sqlite:///") else s.database_url[len("sqlite://"):]
+        if not (path.startswith("/data/") or path == "/data"):
+            problems.append("altare-cloud SQLite must live on the persistent volume (STREAMVAULT_DATABASE_URL=sqlite:////data/streamvault.db)")
+    if s.storage_backend == "local" and not (s.local_storage_dir == "/data" or s.local_storage_dir.startswith("/data/")):
+        problems.append("altare-cloud local media storage must be under /data (STREAMVAULT_LOCAL_STORAGE_DIR=/data/media)")
+    if problems:
+        raise RuntimeError("StreamVault altare-cloud configuration invalid:\n- " + "\n- ".join(problems))
 
 def validate_for_local(s: Settings = settings):
     """Fail fast for the local-pc profile (Phase 2). SQLite is REQUIRED here

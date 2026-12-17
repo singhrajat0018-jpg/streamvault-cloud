@@ -1,0 +1,56 @@
+name: Build and publish STREAMVAULT Cloud to GHCR
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+jobs:
+  build-push:
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ github.token }}
+
+      - name: Extract image tags
+        id: tags
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="main"
+          fi
+          echo "tags=ghcr.io/${{ github.repository_owner }}/streamvault-cloud:${TAG},ghcr.io/${{ github.repository_owner }}/streamvault-cloud:${{ github.sha }}" >> $GITHUB_OUTPUT
+          echo "latest=${TAG == 'main'}" >> $GITHUB_OUTPUT
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push Altare runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infrastructure/altare/Dockerfile
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+          platforms: linux/amd64
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Tag latest on main
+        if: steps.tags.outputs.latest == 'true'
+        run: |
+          docker tag ghcr.io/${{ github.repository_owner }}/streamvault-cloud:${{ github.sha }} \
+            ghcr.io/${{ github.repository_owner }}/streamvault-cloud:latest
+          docker push ghcr.io/${{ github.repository_owner }}/streamvault-cloud:latest
