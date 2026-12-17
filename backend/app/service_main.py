@@ -71,17 +71,37 @@ if __name__ == "__main__":
 
             def SvcDoRun(self):
                 servicemanager.LogInfoEvent("StreamVault: starting")
-                self.ReportServiceStatus(win32service.SERVICE_START_PENDING)
-                from app.service_core import StreamVaultServiceCore
-                port = int(_cfg.get("api_port") or os.environ.get("STREAMVAULT_API_PORT", "8000") or 8000)
-                self._core = StreamVaultServiceCore(api_port=port)
-                self._core.start()
-                self.ReportServiceStatus(win32service.SERVICE_RUNNING)
-                servicemanager.LogInfoEvent("StreamVault: RUNNING")
+                self.ReportServiceStatus(win32service.SERVICE_START_PENDING, 120000)
                 try:
-                    self._core.wait_for_stop()
-                finally:
-                    self._core.stop()
-                    servicemanager.LogInfoEvent("StreamVault: stopped")
+                    from app.service_core import StreamVaultServiceCore
+                    port = int(_cfg.get("api_port") or os.environ.get("STREAMVAULT_API_PORT", "8000") or 8000)
+                    self._core = StreamVaultServiceCore(api_port=port)
+                    st = self._core.start()
+                    self.ReportServiceStatus(win32service.SERVICE_RUNNING)
+                    servicemanager.LogInfoEvent("StreamVault: RUNNING status=%s" % (st or {}))
+                    try:
+                        self._core.wait_for_stop()
+                    finally:
+                        self._core.stop()
+                        servicemanager.LogInfoEvent("StreamVault: stopped")
+                except Exception as exc:
+                    import traceback
+                    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-2000:]
+                    servicemanager.LogErrorMsg("StreamVault service start failed: %r" % exc)
+                    servicemanager.LogErrorMsg("Stack: %s" % tb)
+                    self.ReportServiceStatus(win32service.SERVICE_STOPPED, win32service.SERVICE_NONCRITICAL_ERROR, 0)
+                    raise
 
-        win32serviceutil.HandleCommandLine(StreamVaultService)
+        # pywin32 >= 306: HandleCommandLine with no args only prints usage.
+        # When SCM launches `pythonw -m app.service_main` (no args) we must
+        # enter the dispatcher ourselves (verified against installed source).
+        if len(sys.argv) <= 1:
+            try:
+                servicemanager.PrepareToHostSingle(StreamVaultService)
+                servicemanager.Initialize(StreamVaultService._svc_name_, StreamVaultService._svc_display_name_)
+                servicemanager.StartServiceCtrlDispatcher()
+            except servicemanager.startup_error as e:
+                print(f"StreamVault service dispatcher failed: {e}", file=sys.stderr)
+                raise
+        else:
+            win32serviceutil.HandleCommandLine(StreamVaultService)
