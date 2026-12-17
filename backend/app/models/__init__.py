@@ -66,6 +66,8 @@ class Stream(Base):
     last_successful_reconnect_at = Column(DateTime(timezone=True), nullable=True)
     error_count = Column(Integer, default=0)
     last_error = Column(Text, default="")
+    yt_status = Column(String, default="")        # RTMPS_CONNECTING|RTMPS_CONNECTED|INGESTING|YOUTUBE_TESTING|YOUTUBE_LIVE|YOUTUBE_ERROR
+    yt_broadcast_id = Column(String, default="")
     created_at = Column(DateTime(timezone=True), default=now)
     updated_at = Column(DateTime(timezone=True), default=now, onupdate=now)
     destination = relationship("StreamDestination", uselist=False, cascade="all, delete-orphan")
@@ -120,6 +122,7 @@ class StreamingWorker(Base):
     started_at = Column(DateTime(timezone=True), default=now)
     last_heartbeat_at = Column(DateTime(timezone=True), default=now)
     lease_expires_at = Column(DateTime(timezone=True), nullable=True)
+    lease_epoch = Column(Integer, default=0)  # fencing token, incremented on every lease takeover
     restart_count = Column(Integer, default=0)
     frames = Column(Integer, default=0)
     dropped_frames = Column(Integer, default=0)

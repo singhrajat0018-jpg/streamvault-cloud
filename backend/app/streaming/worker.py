@@ -10,10 +10,18 @@ from .playlist_engine import concat_list
 STATS_RE = re.compile(r"frame=\s*(\d+).*?fps=\s*([\d.]+).*?bitrate=\s*([\d.]+)\s*kbits/s")
 
 def parse_ffmpeg_stats(line: str):
-    if not line: return None
+    if not line or "bitrate=N/A" in line: return None
     m = STATS_RE.search(line)
     if not m: return None
     return {"frames": int(m.group(1)), "fps": float(m.group(2)), "bitrate_kbps": float(m.group(3))}
+
+_AUTH_FAIL_RE = re.compile(r"(403|Forbidden|Unauthorized|invalid stream key|handshake failed|authentication failed)", re.I)
+def classify_ffmpeg_lines(lines) -> str:
+    """Returns 'auth_failed' when output handshake was rejected (e.g. bad YouTube key), else 'exited'."""
+    text = "\n".join(str(x) for x in (lines or []))
+    return "auth_failed" if _AUTH_FAIL_RE.search(text) else "exited"
+
+OUTPUT_STATES = ("PROCESS_RUNNING", "INPUT_READING", "ENCODING", "OUTPUT_CONNECTING", "OUTPUT_ACTIVE", "OUTPUT_STALLED", "OUTPUT_FAILED")
 
 def profile_dims(stream) -> tuple:
     p = PROFILES.get(getattr(stream, "profile", "1080p") or "1080p")
@@ -59,12 +67,16 @@ class FFmpegWorker:
         self._stopping = threading.Event()
         self.last_lines = []
         self._secrets = []
+        self.output_state = "PROCESS_RUNNING"
+        self.last_stats_at = None
+        self.frames_seen = 0
 
     def start(self, argv, secrets=()):
         self._secrets = list(secrets)
         self._stopping.clear()
         self.last_lines = []
-        self.proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+        self.output_state = "OUTPUT_CONNECTING"
+        self.proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0)
         self.pid = self.proc.pid
         self.started_at = datetime.now(timezone.utc)
         args = " ".join(a if a not in self._secrets and all(s not in a for s in self._secrets if s) else "••••" for a in argv[1:])
@@ -72,18 +84,40 @@ class FFmpegWorker:
         self._t = threading.Thread(target=self._reader, daemon=True); self._t.start()
         return self.pid
 
+    def _handle_line(self, line: str):
+        if not line: return
+        self.last_lines.append(scrub(line[-500:], *self._secrets))
+        self.last_lines = self.last_lines[-30:]
+        st = parse_ffmpeg_stats(line)
+        if st:
+            from datetime import datetime, timezone as _tz
+            self.last_stats_at = datetime.now(_tz.utc)
+            self.frames_seen = st["frames"]
+            if st["frames"] > 0 and st["bitrate_kbps"] > 0:
+                self.output_state = "OUTPUT_ACTIVE"
+            self.on_metrics(st)
+
     def _reader(self):
+        # Real FFmpeg progress uses '\r' separators (final '\n'); read raw chunks and split on both (audit C5).
         rc = None
+        buf = b""
         try:
-            for line in self.proc.stderr:
-                line = line.rstrip("\n")
-                if line:
-                    self.last_lines.append(scrub(line[-500:], *self._secrets))
-                    self.last_lines = self.last_lines[-30:]
-                    st = parse_ffmpeg_stats(line)
-                    if st: self.on_metrics(st)
+            fd = self.proc.stderr.fileno()
+            while True:
+                chunk = os.read(fd, 4096)
+                if not chunk: break
+                buf += chunk
+                while b"\n" in buf or b"\r" in buf:
+                    idx_n, idx_r = buf.find(b"\n"), buf.find(b"\r")
+                    idx = min([i for i in (idx_n, idx_r) if i >= 0])
+                    raw, buf = buf[:idx], buf[idx + 1:]
+                    if raw.strip():
+                        self._handle_line(raw.decode("utf-8", "replace"))
+            if buf.strip():
+                self._handle_line(buf.decode("utf-8", "replace"))
         except Exception:
             pass
+        self.output_state = "OUTPUT_FAILED" if not self._stopping.is_set() else self.output_state
         try: rc = self.proc.wait(timeout=5)
         except Exception:
             try: self.proc.kill()

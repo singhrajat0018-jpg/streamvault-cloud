@@ -1,14 +1,14 @@
 """Supervisor: owns worker lifecycle, DB leases, heartbeats, auto-restart, live-input fallback.
 DB is the source of truth — this in-RAM map is only a runtime cache rebuilt by reconcile()."""
-import os, json, tempfile, threading, time
+import os, json, tempfile, threading, time, socket, signal
 from datetime import datetime, timezone, timedelta
 
-from ..core.config import settings
+from ..core.config import settings, effective_worker_id
 from ..core.database import SessionLocal
 from ..core.security import decrypt_secret, scrub
 from ..core.broker import broker
 from ..models import Stream, StreamDestination, StreamCredential, MediaFile, PlaylistItem, StreamingWorker, LiveInput
-from ..streaming.worker import FFmpegWorker, build_ffmpeg_argv, profile_dims
+from ..streaming.worker import FFmpegWorker, build_ffmpeg_argv, profile_dims, classify_ffmpeg_lines
 from ..streaming.playlist_engine import ordered_media_ids
 from ..streaming.state_machine import can_transition
 from .storage import storage
@@ -20,13 +20,15 @@ def _aware(dt):
 
 class Supervisor:
     def __init__(self, host=None):
-        self.host = host or settings.worker_id
+        self.host = host or effective_worker_id()
         self.workers = {}            # stream_id -> FFmpegWorker
         self._lock = threading.RLock()
         self._restart_at = {}        # stream_id -> (when_ts, attempt)
+        self._restart_times = {}     # stream_id -> [ts,...] restart budget window (audit C4)
         self._tmpdirs = {}
         self._thread = None
         self._stop = threading.Event()
+        self._hostname = socket.gethostname()
 
     # ---------- lease ----------
     def acquire_lease(self, db, stream) -> StreamingWorker:
@@ -39,6 +41,7 @@ class Supervisor:
             row = StreamingWorker(stream_id=stream.id, worker_host=self.host, status="STARTING")
             db.add(row)
         row.worker_host = self.host; row.status = "STARTING"
+        row.lease_epoch = (row.lease_epoch or 0) + 1  # fencing token: stale owners' callbacks are ignored
         row.lease_expires_at = now + timedelta(seconds=settings.lease_seconds)
         row.last_heartbeat_at = now
         db.commit(); db.refresh(row)
@@ -92,6 +95,7 @@ class Supervisor:
         with self._lock:
             if stream.id in self.workers and self.workers[stream.id].alive:
                 return {"already_running": True, "pid": self.workers[stream.id].pid}  # idempotent
+            self._reap_stale_pid(db, stream.id)
             dest = db.query(StreamDestination).filter(StreamDestination.stream_id == stream.id).first()
             cred = db.query(StreamCredential).filter(StreamCredential.stream_id == stream.id).first()
             if not dest or not cred:
@@ -116,15 +120,21 @@ class Supervisor:
             record_event(db, stream_id=stream.id, level="system", kind="worker_starting",
                          message=f"worker starting source={stream.current_source} profile={stream.profile}", secrets=[key])
 
+            epoch = row.lease_epoch or 0
             def on_metrics(st, sid=stream.id):
                 sdb = SessionLocal()
                 try:
                     s = sdb.get(Stream, sid); wk = (sdb.query(StreamingWorker).filter(StreamingWorker.stream_id == sid)
                                                     .order_by(StreamingWorker.started_at.desc()).first())
+                    if wk and (wk.lease_epoch or 0) != epoch:
+                        return  # fenced: a newer lease owns this stream now
                     if s:
                         s.last_frame_at = _now(); s.last_heartbeat_at = _now()
-                        if s.state in ("CONNECTING", "STARTING", "RECONNECTING", "FALLBACK") and st.get("frames", 0) > 0:
+                        # LIVE requires advancing frames AND positive bitrate output (audit H1)
+                        if s.state in ("CONNECTING", "STARTING", "RECONNECTING", "FALLBACK") and st.get("frames", 0) > 0 and st.get("bitrate_kbps", 0) > 0:
+                            _prev = s.state
                             s.state = "LIVE" if s.current_source != "fallback" else "FALLBACK"
+                            if _prev == "RECONNECTING": s.last_successful_reconnect_at = _now()
                             if not s.started_at: s.started_at = _now()
                         s.updated_at = _now()
                     if wk:
@@ -156,10 +166,27 @@ class Supervisor:
                         s.last_successful_reconnect_at = s.last_successful_reconnect_at  # unchanged until frames resume
                         sdb.commit()
                         attempt = (wk.restart_count if wk else 1)
-                        delay = min(60, 5 * (2 ** min(attempt - 1, 4)))
-                        self._restart_at[sid] = (time.time() + delay, attempt)
-                        record_event(sdb, stream_id=sid, level="error", kind="worker_exited",
-                                     message=f"ffmpeg exited rc={rc}; restart #{attempt} in {delay}s. tail: {s.last_error}", secrets=[key])
+                        # terminal failure: rejected credentials or restart budget exhausted — never loop forever (audit C4)
+                        now_ts = time.time()
+                        times = [t for t in self._restart_times.get(sid, []) if now_ts - t < 3600]
+                        times.append(now_ts); self._restart_times[sid] = times
+                        if classify_ffmpeg_lines(lines) == "auth_failed":
+                            s.state = "FAILED"; s.desired_state = "STOPPED"
+                            s.last_error = "destination rejected the stream key (auth/handshake failure) — fix the key, then start again"
+                            sdb.commit()
+                            record_event(sdb, stream_id=sid, level="error", kind="destination_failed",
+                                         message="YouTube/RTMPS rejected credentials; not restarting. Correct the stream key, then start the stream.", secrets=[key])
+                        elif len(times) > settings.max_restarts_per_hour:
+                            s.state = "FAILED"; s.desired_state = "STOPPED"
+                            s.last_error = f"restart budget exhausted ({settings.max_restarts_per_hour}/h) — manual start required after cooldown"
+                            sdb.commit()
+                            record_event(sdb, stream_id=sid, level="error", kind="restart_budget_exhausted",
+                                         message=f"worker restart budget exceeded ({len(times)} restarts in 1h); stream marked FAILED. Operator action required.", secrets=[key])
+                        else:
+                            delay = min(60, 5 * (2 ** min(attempt - 1, 4)))
+                            self._restart_at[sid] = (time.time() + delay, attempt)
+                            record_event(sdb, stream_id=sid, level="error", kind="worker_exited",
+                                         message=f"ffmpeg exited rc={rc}; restart #{attempt} in {delay}s. tail: {s.last_error}", secrets=[key])
                     elif s:
                         s.state = "STOPPED"; sdb.commit()
                 except Exception: pass
@@ -243,6 +270,8 @@ class Supervisor:
                     s.current_source = "live"; db.commit()
                     try: self.start_stream(db, s, source_kind="live")
                     except Exception as e: record_event(db, stream_id=s.id, level="error", kind="restore_failed", message=str(e)[:500])
+            self._reconcile_desired(db)
+            self._stall_watchdog(db)
             # lease/heartbeat renewal for owned workers
             for sid, w in list(self.workers.items()):
                 wk = (db.query(StreamingWorker).filter(StreamingWorker.stream_id == sid)
@@ -250,6 +279,56 @@ class Supervisor:
                 if wk and w.alive:
                     wk.last_heartbeat_at = _now(); wk.lease_expires_at = _now() + timedelta(seconds=settings.lease_seconds); db.commit()
         finally: db.close()
+
+    def _reconcile_desired(self, db):
+        """Continuous reconciliation: DB desired_state is truth; workers converge to it every tick.
+        This is what makes scheduler/API-only desired_state changes take effect without a supervisor restart."""
+        now_t = time.time()
+        for s in db.query(Stream).filter(Stream.desired_state == "RUNNING").all():
+            if s.id in self.workers and self.workers[s.id].alive: continue
+            if s.id in self._restart_at and self._restart_at[s.id][0] > now_t: continue
+            if s.state == "FAILED": continue  # terminal: operator must act (auth failure / budget)
+            try: self.start_stream(db, s)
+            except Exception as e:
+                self._restart_at[s.id] = (now_t + 60, 0)
+                record_event(db, stream_id=s.id, level="error", kind="reconcile_failed", message=str(e)[:400])
+        for s in db.query(Stream).filter(Stream.desired_state == "STOPPED").all():
+            if s.id in self.workers and self.workers[s.id].alive:
+                self.stop_stream(db, s)
+
+    def _stall_watchdog(self, db):
+        """No advancing frames while supposedly LIVE => classify OUTPUT_STALLED, recycle the process once."""
+        for sid, w in list(self.workers.items()):
+            if not w.alive: continue
+            s = db.get(Stream, sid)
+            if not s or s.state not in ("LIVE", "FALLBACK"): continue
+            lf = _aware(s.last_frame_at)
+            if lf and (_now() - lf).total_seconds() > settings.stall_seconds:
+                w.output_state = "OUTPUT_STALLED"
+                record_event(db, stream_id=sid, level="error", kind="ffmpeg_stalled",
+                             message=f"no output frames for >{settings.stall_seconds}s (OUTPUT_STALLED) — recycling encoder process")
+                self.workers.pop(sid, None)
+                try: w.stop()
+                except Exception: pass
+                s.state = "RECONNECTING"; db.commit()
+                self._restart_at[sid] = (time.time() + 5, 1)
+
+    def _reap_stale_pid(self, db, stream_id):
+        """Kill an orphaned FFmpeg from a dead supervisor on THIS host before starting a replacement (audit C6)."""
+        if stream_id in self.workers and self.workers[stream_id].alive: return
+        try:
+            row = (db.query(StreamingWorker).filter(StreamingWorker.stream_id == stream_id)
+                   .order_by(StreamingWorker.started_at.desc()).first())
+            if not row or not row.process_pid or row.process_pid == os.getpid(): return
+            if not (row.worker_host or "").startswith(self._hostname): return
+            if _aware(row.lease_expires_at) and _aware(row.lease_expires_at) > _now(): return
+            os.kill(row.process_pid, signal.SIGTERM)
+            record_event(db, stream_id=stream_id, level="warning", kind="orphan_reaped",
+                         message=f"terminated stale ffmpeg pid={row.process_pid} from previous supervisor on this host")
+        except ProcessLookupError:
+            pass
+        except Exception:
+            pass
 
     def run_forever(self):
         self.reconcile()

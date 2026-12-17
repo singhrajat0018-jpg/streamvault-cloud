@@ -292,15 +292,39 @@ def _check_storage(db, user, incoming=0):
     if total + incoming > settings.max_storage_gb * 1024 ** 3:
         raise HTTPException(403, "storage plan limit exceeded")
 
+def _spool_to_tmpfile(chunks, max_bytes):
+    """Stream an upload to a temp file (never whole-file RAM — audit H5). Returns (path, size)."""
+    import tempfile as _tf
+    fd, path = _tf.mkstemp(prefix="sv-upload-")
+    size = 0
+    with os.fdopen(fd, "wb") as f:
+        for chunk in chunks:
+            if not chunk: continue
+            size += len(chunk)
+            if size > max_bytes:
+                f.close(); os.remove(path); raise HTTPException(400, "file exceeds plan upload limit")
+            f.write(chunk)
+    if size == 0: os.remove(path); raise HTTPException(400, "empty upload")
+    return path, size
+
 @router.put("/media/upload/{mid}/content")
 async def media_content(mid: str, req: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     m = db.get(MediaFile, mid)
     if not m or m.owner_id != user.id: raise HTTPException(404, "media not found")
-    data = await req.body()
-    if len(data) == 0: raise HTTPException(400, "empty upload")
-    if len(data) > settings.max_upload_mb * 1024 * 1024: raise HTTPException(400, "file exceeds plan upload limit")
-    storage.put(m.storage_key, data); m.size_bytes = len(data); db.commit()
-    return {"ok": True, "size_bytes": len(data)}
+    import tempfile as _tf
+    fd, path = _tf.mkstemp(prefix="sv-upload-"); size = 0; max_b = settings.max_upload_mb * 1024 * 1024
+    try:
+        with os.fdopen(fd, "wb") as f:
+            async for chunk in req.stream():
+                if not chunk: continue
+                size += len(chunk)
+                if size > max_b: raise HTTPException(400, "file exceeds plan upload limit")
+                f.write(chunk)
+        if size == 0: raise HTTPException(400, "empty upload")
+        storage.put_file(m.storage_key, path); m.size_bytes = size; db.commit()
+        return {"ok": True, "size_bytes": size}
+    finally:
+        if os.path.exists(path): os.remove(path)
 
 @router.post("/media/upload/{mid}/complete")
 def media_complete(mid: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -314,13 +338,20 @@ def media_complete(mid: str, user: User = Depends(get_current_user), db: Session
 async def media_upload_direct(file: UploadFile = File(...), user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     ext = os.path.splitext(file.filename or "")[1].lower()
     if ext not in ALLOWED_EXT: raise HTTPException(400, f"unsupported extension {ext}")
-    data = await file.read()
-    if len(data) > settings.max_upload_mb * 1024 * 1024: raise HTTPException(400, "file exceeds plan upload limit")
-    _check_storage(db, user, len(data))
-    mid = str(uuid.uuid4()); key = f"{user.id}/{mid}{ext}"
-    storage.put(key, data)
+    def _chunks():
+        while True:
+            c = file.file.read(1024 * 1024)
+            if not c: break
+            yield c
+    tmp_path, size = _spool_to_tmpfile(_chunks(), settings.max_upload_mb * 1024 * 1024)
+    try:
+        _check_storage(db, user, size)
+        mid = str(uuid.uuid4()); key = f"{user.id}/{mid}{ext}"
+        storage.put_file(key, tmp_path)
+    finally:
+        if os.path.exists(tmp_path): os.remove(tmp_path)
     m = MediaFile(id=mid, owner_id=user.id, name=file.filename, storage_key=key, original_filename=file.filename,
-                  mime_type=file.content_type or "", size_bytes=len(data), status="uploading")
+                  mime_type=file.content_type or "", size_bytes=size, status="uploading")
     db.add(m); db.commit(); _finalize_media(db, m)
     return media_dto(m)
 
@@ -356,7 +387,16 @@ def delete_media(mid: str, user: User = Depends(get_current_user), db: Session =
 async def replace_media(mid: str, file: UploadFile = File(...), user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     m = db.get(MediaFile, mid)
     if not m or m.owner_id != user.id: raise HTTPException(404, "media not found")
-    data = await file.read(); storage.put(m.storage_key, data); m.size_bytes = len(data); m.status = "uploading"; db.commit()
+    def _chunks2():
+        while True:
+            c = file.file.read(1024 * 1024)
+            if not c: break
+            yield c
+    tmp_path, size = _spool_to_tmpfile(_chunks2(), settings.max_upload_mb * 1024 * 1024)
+    try: storage.put_file(m.storage_key, tmp_path)
+    finally:
+        if os.path.exists(tmp_path): os.remove(tmp_path)
+    m.size_bytes = size; m.status = "uploading"; db.commit()
     _finalize_media(db, m)
     record_event(db, stream_id="", user_id=user.id, level="info", kind="media_replaced", message=f"media {m.name} replaced")
     return media_dto(m)

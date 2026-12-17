@@ -28,8 +28,22 @@ class Settings:
     max_storage_gb: int = field(default_factory=lambda: _int("STREAMVAULT_MAX_STORAGE_GB", 100))
     max_bitrate_kbps: int = field(default_factory=lambda: _int("STREAMVAULT_MAX_BITRATE_KBPS", 12000))
     log_retention_days: int = field(default_factory=lambda: _int("STREAMVAULT_LOG_RETENTION_DAYS", 30))
-    worker_id: str = field(default_factory=lambda: os.environ.get("STREAMVAULT_WORKER_ID", "worker-local-1"))
+    worker_id: str = field(default_factory=lambda: os.environ.get("STREAMVAULT_WORKER_ID", ""))
     lease_seconds: int = field(default_factory=lambda: _int("STREAMVAULT_LEASE_SECONDS", 30))
+    # --- Phase 9FR reliability / observability ---
+    stall_seconds: int = field(default_factory=lambda: _int("STREAMVAULT_STALL_SECONDS", 45))
+    max_restarts_per_hour: int = field(default_factory=lambda: _int("STREAMVAULT_MAX_RESTARTS_PER_HOUR", 10))
+    restart_cooldown_seconds: int = field(default_factory=lambda: _int("STREAMVAULT_RESTART_COOLDOWN_SECONDS", 300))
+    alert_webhook_url: str = field(default_factory=lambda: os.environ.get("STREAMVAULT_ALERT_WEBHOOK_URL", ""))
+    # --- Phase 9B cloud / 9E youtube / 9I budget ---
+    hcloud_token: str = field(default_factory=lambda: os.environ.get("HCLOUD_TOKEN", ""))
+    hcloud_ssh_key_id: str = field(default_factory=lambda: os.environ.get("STREAMVAULT_HCLOUD_SSH_KEY_ID", ""))
+    google_client_id: str = field(default_factory=lambda: os.environ.get("GOOGLE_CLIENT_ID", ""))
+    google_client_secret: str = field(default_factory=lambda: os.environ.get("GOOGLE_CLIENT_SECRET", ""))
+    google_redirect_uri: str = field(default_factory=lambda: os.environ.get("STREAMVAULT_GOOGLE_REDIRECT_URI", "http://127.0.0.1:8000/integrations/youtube/callback"))
+    monthly_budget_usd: float = field(default_factory=lambda: float(os.environ.get("STREAMVAULT_MONTHLY_BUDGET_USD", "0") or 0))
+    backup_dir: str = field(default_factory=lambda: os.environ.get("STREAMVAULT_BACKUP_DIR", "./backups"))
+    backup_retention: int = field(default_factory=lambda: _int("STREAMVAULT_BACKUP_RETENTION", 7))
 
     def fernet_key(self) -> str:
         if self.encryption_key:
@@ -39,6 +53,31 @@ class Settings:
         return base64.urlsafe_b64encode(hashlib.sha256(self.secret_key.encode()).digest()).decode()
 
 settings = Settings()
+
+def effective_worker_id() -> str:
+    if settings.worker_id: return settings.worker_id
+    import socket
+    return f"{socket.gethostname()}-{os.getpid()}"
+
+def validate_for_production(s: Settings = settings):
+    """Fail fast: a production process must NEVER run with dev fallbacks (Phase 9 audit C1/C2)."""
+    if s.env != "production":
+        return
+    problems = []
+    if s.fake_ffmpeg: problems.append("STREAMVAULT_FAKE_FFMPEG must be 0 in production")
+    if not s.encryption_key: problems.append("STREAMVAULT_ENCRYPTION_KEY is required (generate a Fernet key)")
+    else:
+        try:
+            from cryptography.fernet import Fernet
+            Fernet(s.encryption_key.encode())
+        except Exception: problems.append("STREAMVAULT_ENCRYPTION_KEY is not a valid Fernet key")
+    if len(s.secret_key) < 32 or s.secret_key.startswith("dev-"): problems.append("STREAMVAULT_SECRET_KEY must be >=32 random chars")
+    if s.database_url.startswith("sqlite"): problems.append("production requires PostgreSQL (STREAMVAULT_DATABASE_URL)")
+    if "*" in s.cors_origins: problems.append("STREAMVAULT_CORS_ORIGINS must not be '*' in production")
+    if os.environ.get("STREAMVAULT_EMBEDDED_WORKER", "1") == "1" and s.env == "production":
+        problems.append("embedded worker must be disabled on the API in production (STREAMVAULT_EMBEDDED_WORKER=0); worker_main owns publishing")
+    if problems:
+        raise RuntimeError("StreamVault production configuration invalid:\n- " + "\n- ".join(problems))
 
 RES_RANK = {"480p": 480, "720p": 720, "1080p": 1080, "2160p": 2160, "4k": 2160}
 PROFILES = {

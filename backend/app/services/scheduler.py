@@ -36,7 +36,9 @@ def compute_next(schedule, from_dt=None):
         return cand.astimezone(timezone.utc)
     return None
 
-def run_due_schedules(db, supervisor, record_event):
+def run_due_schedules(db, supervisor=None, record_event=None):
+    """Phase 9: the scheduler ONLY writes desired_state. Workers reconcile it on their tick
+    (audit H8: the scheduler container has no FFmpeg and must not own publishers)."""
     from ..models import StreamSchedule, Stream
     now = datetime.now(timezone.utc)
     due = (db.query(StreamSchedule).filter(StreamSchedule.enabled == True).all())
@@ -48,15 +50,18 @@ def run_due_schedules(db, supervisor, record_event):
             if s:
                 try:
                     if sch.action == "start":
-                        s.desired_state = "RUNNING"; db.commit(); supervisor.start_stream(db, s)
+                        s.desired_state = "RUNNING"
                     elif sch.action == "stop":
-                        s.desired_state = "STOPPED"; db.commit(); supervisor.stop_stream(db, s)
+                        s.desired_state = "STOPPED"
                     elif sch.action == "activate_playlist" and sch.playlist_id:
-                        s.playlist_id = sch.playlist_id; s.desired_state = "RUNNING"; db.commit(); supervisor.start_stream(db, s)
-                    record_event(db, stream_id=s.id, level="info", kind="schedule_executed", message=f"schedule '{sch.name}' → {sch.action}")
+                        s.playlist_id = sch.playlist_id; s.desired_state = "RUNNING"
+                    db.commit()
+                    if record_event:
+                        record_event(db, stream_id=s.id, level="info", kind="schedule_executed", message=f"schedule '{sch.name}' → {sch.action} (desired_state={s.desired_state}; workers will reconcile)")
                     executed.append(sch.id)
                 except Exception as e:
-                    record_event(db, stream_id=s.id, level="error", kind="schedule_failed", message=str(e)[:500])
+                    if record_event:
+                        record_event(db, stream_id=s.id, level="error", kind="schedule_failed", message=str(e)[:500])
             sch.last_run_at = now
             sch.next_run_at = None if sch.recurrence == "once" else compute_next(sch, now)
             if sch.recurrence == "once": sch.enabled = False

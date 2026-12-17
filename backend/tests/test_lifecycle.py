@@ -103,6 +103,7 @@ def test_schedule_executes_persistently(client, auth):
     try: ran = run_due_schedules(db, supervisor, record_event)
     finally: db.close()
     assert r.json()["id"] in ran
+    supervisor.tick()  # Phase 9: scheduler writes desired_state; worker tick reconciles
     wait_state(client, auth, sid, {"LIVE"}, timeout=10)
     assert client.post(f"/streams/{sid}/stop", headers=auth).status_code == 200
 

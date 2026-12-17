@@ -5,12 +5,24 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
-from .core.config import settings
+from .core.config import settings, validate_for_production
+validate_for_production()  # fail fast in production (audit C1/C2)
 from .core.database import init_db, SessionLocal
 from .api.routes import router
 from .services.supervisor import supervisor
 from .services.scheduler import run_due_schedules
 from .services.events import record_event
+
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request, call_next):
+        resp = await call_next(request)
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("Referrer-Policy", "no-referrer")
+        resp.headers.setdefault("Cache-Control", "no-store")
+        if request.url.scheme == "https":
+            resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+        return resp
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
     _hits = {}
@@ -50,6 +62,7 @@ async def lifespan(app):
 
 app = FastAPI(title="STREAMVAULT CLOUD API", version="1.0.0", lifespan=lifespan)
 app.add_middleware(RateLimitMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
 app.include_router(router)
